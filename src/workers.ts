@@ -1,0 +1,196 @@
+import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { Writable, Readable } from "node:stream";
+import { createInterface } from "node:readline";
+import { ClientApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
+import type { JsonAnswer, Worker, WorkerHost } from "./api.ts";
+import type { Profile } from "./config.ts";
+
+// A read-only Claude worker gets only these built-in tools; Room refuses any other permission request.
+export const claudeReadTools = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
+
+// Starts a throwaway session to read the harness's model and effort choices.
+export async function describe(profile: Profile) {
+  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku", "or a full model ID"] },
+    effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
+  const child = spawn(profile.command, profile.args, { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"] });
+  const connection = new ClientApp({ name: "agent-room" }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+  try {
+    await connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
+    if (profile.authMethod) await connection.agent.request("authenticate", { methodId: profile.authMethod });
+    const { configOptions = [] } = await connection.agent.request("session/new", { cwd: tmpdir(), mcpServers: [] });
+    const values = (category: string) => {
+      const option = configOptions?.find(o => o.category === category);
+      return option?.type === "select" ? { default: option.currentValue,
+        values: option.options.flatMap(o => "options" in o ? o.options : [o]).map(o => o.value) } : undefined;
+    };
+    return { model: values("model"), effort: values("thought_level") };
+  } finally {
+    connection.close();
+    child.kill();
+  }
+}
+
+function mcpEndpoints(host: WorkerHost) {
+  return [{ name: "agent_room", url: host.mcpUrl }, ...host.attempt.mcps.map(name => ({
+    name, url: `${host.mcpUrl}/${encodeURIComponent(name)}`,
+  }))];
+}
+
+export async function startWorker(profile: Profile, host: WorkerHost, signal: AbortSignal): Promise<Worker> {
+  const { attempt, token, mcpUrl } = host;
+  const env = { ...process.env, ...(attempt.permissions === "read_only" ? profile.readOnlyEnv : {}), AGENT_ROOM_TOKEN: token };
+  if (profile.driver === "claude") return claudeWorker(profile, host, env, signal);
+
+  const child = spawn(profile.command, profile.args, { cwd: attempt.cwd, env, stdio: "pipe" });
+  let stderr = "";
+  child.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
+  await once(child, "spawn");
+  let text = "";
+  const app = new ClientApp({ name: "agent-room" });
+  app.onNotification("session/update", ({ params: { update } }) => {
+    if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+      text += update.content.text;
+      host.trace("text", update.content.text);
+    } else if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text") {
+      host.trace("thought", update.content.text);
+    } else if (update.sessionUpdate === "plan") {
+      host.trace("plan", update.entries);
+    } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      host.trace("tool", { id: update.toolCallId, title: update.title, status: update.status });
+    }
+  });
+  app.onRequest("session/request_permission", async ({ params, signal: requestSignal }) => {
+    const result = await host.ask("permission", params.toolCall.title ?? "Allow this tool call?", {
+      options: params.options, tool: params.toolCall,
+    }, requestSignal);
+    return { outcome: { outcome: "selected", optionId: String(result.option) } };
+  });
+  app.onRequest("elicitation/create", async ({ params, signal: requestSignal }) => {
+    if (params.mode !== "form") return { action: "decline" };
+    const answer = await host.ask("form", params.message, { schema: params.requestedSchema }, requestSignal);
+    return { action: "accept", content: answer };
+  });
+  for (const method of ["cursor/ask_question", "cursor/create_plan"]) {
+    app.onRequest(method, (params: unknown) => params as JsonAnswer, async ({ params, signal: requestSignal }) => {
+      // Cursor extensions define their own response objects. Preserve the wire shape.
+      return host.ask(method, method, params, requestSignal);
+    });
+  }
+  const connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+  child.once("close", host.disconnected);
+  function close() {
+    connection.close();
+    child.stdin.end();
+    child.kill();
+  }
+  signal.addEventListener("abort", close, { once: true });
+  try {
+    signal.throwIfAborted();
+    const agent = connection.agent;
+    const info = await agent.request("initialize", { protocolVersion: PROTOCOL_VERSION,
+      clientInfo: { name: "agent-room", version: "0.1.0" }, clientCapabilities: { elicitation: { form: {} } } });
+    if (profile.authMethod) await agent.request("authenticate", { methodId: profile.authMethod });
+    const mcpServers = profile.mcp === "none" ? [] : mcpEndpoints(host).map(({ name, url }) => profile.mcp === "http"
+      ? { type: "http" as const, name, url, headers: [{ name: "Authorization", value: `Bearer ${token}` }] }
+      : { name, command: process.execPath, args: [process.argv[1], "mcp", ...(name === "agent_room" ? [] : [name])],
+        env: [{ name: "AGENT_ROOM_TOKEN", value: token }, { name: "AGENT_ROOM_PORT", value: new URL(mcpUrl).port }] });
+    let sessionId = attempt.session, options;
+    if (sessionId) {
+      ({ configOptions: options } = await agent.request("session/resume", { sessionId, cwd: attempt.cwd, mcpServers }));
+    } else {
+      ({ sessionId, configOptions: options } = await agent.request("session/new", { cwd: attempt.cwd, mcpServers }));
+    }
+    host.bindSession(sessionId);
+    // Harnesses name these options differently (AGY thought_level, OpenCode effort) but share the category.
+    for (const [category, value] of [["model", attempt.model], ["thought_level", attempt.effort]] as const) {
+      if (!value) continue;
+      const option = options?.find(o => o.category === category);
+      if (!option) throw new Error(`${attempt.target} does not offer a ${category} setting over ACP`);
+      // Options can depend on each other (a model may add a thought level), so keep the latest list.
+      ({ configOptions: options } = await agent.request("session/set_config_option", { sessionId, configId: option.id, value }));
+    }
+    const current = (category: string) => (options?.find(o => o.category === category)?.currentValue ?? null) as string | null;
+    host.settings(current("model"), current("thought_level"));
+    return {
+      canDetach: !!info.agentCapabilities?.sessionCapabilities?.resume,
+      async turn(prompt) {
+        text = "";
+        const { stopReason } = await agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
+        return { text, stopReason };
+      },
+    };
+  } catch (error) {
+    close();
+    throw new Error([String(error), stderr.trim()].filter(Boolean).join("\n"));
+  }
+}
+
+function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv, signal: AbortSignal): Worker {
+  let session = host.attempt.session;
+  let child: ReturnType<typeof spawn> | undefined;
+  const mcp = JSON.stringify({ mcpServers: Object.fromEntries(mcpEndpoints(host).map(({ name, url }) => [
+    name, { type: "http", url, headers: { Authorization: "Bearer ${AGENT_ROOM_TOKEN}" } },
+  ])) });
+  function close() { child?.kill("SIGTERM"); }
+  signal.addEventListener("abort", close, { once: true });
+  return {
+    canDetach: true,
+    async turn(prompt) {
+      signal.throwIfAborted();
+      const args = [...profile.args, "-p", "--verbose", "--output-format", "stream-json",
+        "--strict-mcp-config", "--mcp-config", mcp,
+        "--permission-prompt-tool", "mcp__agent_room__permission_prompt"];
+      if (host.attempt.model) args.push("--model", host.attempt.model);
+      if (host.attempt.effort) args.push("--effort", host.attempt.effort);
+      // Without Bash or edit tools, user settings that allow them have nothing to allow.
+      if (host.attempt.permissions === "read_only") args.push("--tools", claudeReadTools.join(","), "--permission-mode", "manual");
+      if (session) args.push("--resume", session);
+      const run = spawn(profile.command, args, { cwd: host.attempt.cwd, env, stdio: "pipe" });
+      child = run;
+      let stderr = "", text = "", stopReason = "", failure = "";
+      let limited = false;
+      run.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
+      const exit = once(run, "close");
+      // Start the reader before sending input; either the spawn or the reader can fail.
+      const read = async () => {
+        for await (const line of createInterface({ input: run.stdout })) {
+          if (!line.trim()) continue;
+          const event = JSON.parse(line);
+          if (event.session_id && event.session_id !== session) {
+            session = event.session_id;
+            host.bindSession(event.session_id);
+          }
+          if (event.type === "system" && event.subtype === "init") host.settings(event.model, null);
+          if (event.type === "assistant") {
+            const parts = event.message.content;
+            const message = parts.filter((p: { type: string }) => p.type === "text").map((p: { text: string }) => p.text).join("");
+            if (message) {
+              text = message;
+              host.trace("text", message);
+            }
+            for (const part of parts) {
+              if (part.type === "thinking") host.trace("thought", part.thinking);
+              if (part.type === "tool_use") host.trace("tool", { title: part.name });
+            }
+          }
+          if (event.type === "result") {
+            stopReason = event.subtype === "success" ? event.stop_reason ?? "end_turn" : event.subtype;
+            limited = stopReason.startsWith("error_max_") || stopReason === "max_tokens";
+            if (event.is_error && !limited)
+              failure = (event.errors ?? []).join("\n") || event.result || stopReason;
+            if (event.result && !(limited && text)) text = event.result;
+          }
+        }
+      };
+      run.stdin.on("error", (error: NodeJS.ErrnoException) => { if (error.code !== "EPIPE") run.kill(); });
+      run.stdin.end(prompt);
+      const [[code]] = await Promise.all([exit, read()]);
+      child = undefined;
+      if (!stopReason || failure || (code !== 0 && !limited))
+        throw new Error(failure || stderr.trim() || `Claude exited ${code} without a completed turn`);
+      return { text, stopReason };
+    },
+  };
+}

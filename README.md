@@ -1,0 +1,174 @@
+# Agent Room
+
+Ask one coding agent to work with another. For example, OpenCode can ask Antigravity (AGY) to investigate a test, and AGY can ask Claude Code for a second opinion. Agent Room runs on your computer and saves the replies and files, even if you close the chat.
+
+## Prerequisites
+
+- [Bun](https://bun.com/) 1.4.4 or later. There is no build step.
+- At least one coding agent installed and signed in: OpenCode, AGY, or Claude Code.
+
+## 1. Install and start the daemon
+
+From your local Agent Room checkout directory, install dependencies and start the daemon in **Terminal 1**:
+
+```sh
+bun install --frozen-lockfile
+./src/cli.ts serve
+```
+
+Leave that terminal running.
+
+## 2. Get your first reply
+
+Open **Terminal 2** in the same Agent Room directory:
+
+```sh
+pwd
+./src/cli.ts board
+```
+
+1. Open the private URL printed by `board` and choose **Dispatch** (or press <kbd>N</kbd>).
+2. Pick an agent you're signed in to. For the project path, paste the directory printed by `pwd`. The agent works directly in that directory. Leave **Model** and **Effort** empty to use the agent's defaults.
+3. Enter **“How do I run the tests in this repository?”** and click **Dispatch**. Answer any permission request on the board, or choose **Read-only** or **Approve all** under **Permissions** before dispatching. The agent's reply streams into the task's timeline as it works.
+
+The board lists each task on the left, with delegated tasks nested under the task that dispatched them. The middle pane streams the selected task live: the agent's text, collapsed thinking and tool calls, its plan, and a card for each question, permission request and submission. The box at the bottom sends a follow-up, or hands the task off to another agent once it has finished. Questions from every task collect at the top of the right pane. Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for commands, or <kbd>?</kbd> for keyboard shortcuts.
+
+### Prefer the terminal?
+
+From the same directory, run the following. Replace `agy` with `claude` or `opencode` if that's the agent you're using.
+
+```sh
+./src/cli.ts dispatch agy 'How do I run the tests in this repository?' --read-only
+```
+
+`dispatch` waits until the agent submits, fails or asks a question, then prints the result. `work` identifies the task, `attempt` identifies this agent's run, `entry` holds the answer or question, and `after` marks your place in the replies. Ctrl-C stops waiting but not the agent. To pick up again, for example after answering a question, run `wait` with **your** values:
+
+```sh
+./src/cli.ts wait work:abc --after 12
+```
+
+You can switch to the board at any point. To use a different project, add `--cwd /path/to/project` to `dispatch`. `--read-only` refuses file edits and shell commands; `--allow-all` approves every permission request the agent makes. Omit both to answer each request with `answer` or on the board.
+
+## 3. Connect a chat (MCP)
+
+To send tasks from an existing chat, add Agent Room to that app's tools using MCP (Model Context Protocol). From the Agent Room directory, run the line for the app you want to **send from**:
+
+```sh
+opencode mcp add --global agent_room -- "$PWD/src/cli.ts" mcp
+agy mcp add agent_room "$PWD/src/cli.ts" mcp
+claude mcp add --scope user agent_room -- "$PWD/src/cli.ts" mcp
+```
+
+For clients such as Cursor or Claude Desktop that read a `mcpServers` JSON file, add:
+
+```json
+{
+  "mcpServers": {
+    "agent_room": {
+      "command": "/path/to/agent-room/src/cli.ts",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The client needs `bun` on its `PATH`. If a desktop app uses a different `PATH` than your shell, set `"command"` to the absolute path from `command -v bun` and `"args"` to `["/path/to/agent-room/src/cli.ts", "mcp"]`. Reload MCP tools or restart the client after editing.
+
+You don't need to register the receiving agent to run the first task.
+
+### Use the same MCP servers across agents
+
+Room shares its entire MCP catalog with connected chats. Workers get a shared server only when the dispatch names it with `--mcp <name>` (or `mcps` in `dispatch`); a worker's own dispatches inherit that list. Once you've connected a chat, ask **“What shared MCP servers are available?”** Or list their names from the terminal:
+
+```sh
+./src/cli.ts mcps
+./src/cli.ts mcps <server-name>
+```
+
+Room reads the user MCP configurations for OpenCode, AGY, Claude Code, Claude Desktop, and Cursor, plus project configurations in the directory where you started `serve`. To include another project's config, run `./src/cli.ts share /path/to/.mcp.json` once. Room remembers the path and rereads it when you list servers or launch a worker. It connects to each upstream on first use.
+
+Every room sees the same server names, but **each room has its own live MCP connections**. In OpenCode, ask **“Use Room's browser to fill in the draft. Then ask AGY to read it back without reloading the page.”** OpenCode's first `mcp_call` opens a connection for that chat's room. AGY shares it when the dispatch includes that server in `mcps`. Starting the same task in an unrelated chat opens a separate connection. Managed workers get the original MCP tool names; existing chats can use `mcp_list` and `mcp_call`.
+
+To bring another chat into the same room, ask the first chat for its `context` or copy `room` from the dispatch receipt. Then ask the second chat to join that room ID. OpenCode identifies the chat on each tool call. Claude Code's stdio integration uses the session ID supplied when it starts the MCP process. If an app supplies no chat ID, the agent must pass the returned `room` on subsequent calls and dispatches. Two chats never share a room just because they use the same MCP transport.
+
+In a terminal, each top-level `dispatch` starts a new room unless you pass `--room <id>` or hand off existing `--work`. To get a room ID before dispatch, run `./src/cli.ts context`.
+
+Room separates connections, not external data. Two rooms can still edit the same file or database row, or attach to the same external browser. For separate Playwright browser profiles, configure the Playwright MCP with `--isolated`. Room uses the configured environment and HTTP headers. An OAuth login stored privately by another app, a plugin-only tool, or a browser tab that app already owns is not automatically imported.
+
+### Try a chat-to-chat dispatch
+
+- **In OpenCode** (supports automatic `wake` back into the originating chat):
+  > Use Agent Room to ask AGY how to run the tests in `/path/to/your-project`. Bring the answer back to this chat when it's ready.
+- **In Claude Code or Claude Desktop** (no automatic wake into the originating chat): ask it to use `dispatch`, which waits up to 30 seconds for the answer. If the agent is still working, call `wait` with the returned `work` ID and `after` cursor. If you close the chat early, the answer stays saved in the room.
+
+---
+
+## Which agents can I use?
+
+| Agent | What you can do |
+| --- | --- |
+| OpenCode V2 | Send and receive tasks. Replies can appear automatically in the chat that asked. Tested with 2.4.1. |
+| Antigravity CLI (AGY) | Send and receive tasks, ask questions, and delegate to another agent. Tested with 1.5.20. |
+| Claude Code | Send and receive tasks and answer a worker's questions from chat. Tested with 2.1.332. |
+| Claude Desktop | Configured to send tasks from chat, not to run as a worker. Not tested in the desktop app. |
+| Cursor CLI | Configured to send and receive tasks locally. Not live-tested. |
+| OpenClaw | Configured to run as a worker and return its final text. The worker has no Agent Room tools; it can't delegate or attach files. Not live-tested. |
+
+Agent Room runs workers on your workstation. See the [design document](docs/design.md) for protocol details and the full verification record.
+
+## Reference
+
+### Useful CLI options and follow-ups
+
+Run `/path/to/agent-room/src/cli.ts --help` for the full command list (or see [`src/cli.ts`](src/cli.ts)):
+
+- **Handoff to another agent:** `dispatch claude 'Review that finding.' --work <work-id>` keeps the original requester, mailbox, and workspace.
+- **Follow-up message:** `post <attempt-id> 'Check Windows line endings too.'` sends another turn to an active, idle or submitted worker. A submitted worker continues its saved session and submits a new answer, if its harness can resume sessions.
+- **Answer prompts:** `answer <input-id> <option-id>` for permissions (use an `optionId` from `entry.data.options`), or pass a quoted JSON object for forms.
+- **Model and effort:** `--model <id>` and `--effort <level>` take the harness's own values. `targets <target>` starts the harness once and lists them, for example `targets opencode`. Without the flags, the attempt uses the profile's `model` and `effort`, then the harness default. The attempt records the model and effort the session actually used. ACP harnesses that don't offer the setting fail the attempt.
+- **Permissions:** `--read-only` approves reads and searches and refuses edits and commands without asking. Claude and OpenCode are fully read-only; AGY can still edit files without asking. `--allow-all` approves every request. Without either, each request goes to you. Workers' calls to Agent Room's own tools are always approved.
+- **Permission history:** `read` hides permission requests and approvals; add `--permissions` to include them.
+- **Retry / interrupt control:** `--key <name>` deduplicates repeated dispatches from the same caller; `cancel <attempt-id>` stops a worker; `resume <attempt-id> '<prompt>'` reconnects an interrupted session if the harness supports resume.
+
+### MCP tools and HTTP API
+
+[`src/api.ts`](src/api.ts) defines the shared schema for the CLI, stdio MCP, Streamable HTTP MCP (`/mcp`), and JSON HTTP API (`POST /api/<operation>`).
+
+| MCP tool | Purpose |
+| --- | --- |
+| `targets` | List configured profiles and whether each executable is installed. With `target`, list that harness's model and effort values. |
+| `context` | Get the current room ID or join a room by passing `room`. |
+| `mcp_list`, `mcp_share` | List shared servers, inspect one server's tools, prompts and resources, or publish another config from an originating chat. |
+| `mcp_call`, `mcp_read`, `mcp_prompt` | Call a tool, read a resource by URI, or get a named prompt on the shared connection. |
+| `dispatch` | Start work (or a new attempt on existing `--work`). Top-level MCP calls require an absolute `cwd`. Optional `model`, `effort`, `permissions` and `mcps`. |
+| `read`, `wait` | Read entries by ID/address (up to 100 entries + cursor), or wait for the next notice. `dispatch` already waits up to `timeout_ms` (30 s by default, 0 to return at once), so call `wait` only if it returns without an `entry`. |
+| `post` | Post to a room or mailbox, or send a follow-up turn to an attempt. |
+| `ask`, `answer` | Ask the requester a question from a worker; return a choice, text, or form values. |
+| `submit` | Publish a worker's final answer and optional attached workspace files. |
+| `cancel`, `resume` | Cancel a worker, or resume an interrupted session with a new prompt. |
+
+Managed workers see only `targets`, `dispatch`, `read`, `wait`, `post`, `ask`, `answer`, `submit` and `cancel`. They get shared MCP servers as native tools when the dispatch lists them in `mcps`.
+
+Direct HTTP clients authenticate with `Authorization: Bearer <token>` using the `token` file in the data directory. `GET /events/<attempt>` streams live session events (SSE, supports `Last-Event-ID`), and `GET /artifacts/<artifact>` downloads attached files.
+
+### Configuration, recovery, and tests
+
+- **Data directory:** Defaults to `$XDG_DATA_HOME/agent-room` or `~/.local/share/agent-room` (`room.sqlite`, `blobs/`, and `token`).
+- **Separate instance:** Set `AGENT_ROOM_HOME` and `AGENT_ROOM_PORT` on both `serve` and its clients (CLI/MCP).
+- **Shared MCP configuration:** Add a `mcpServers` map to `mcp.json` in the data directory, or use an existing OpenCode `mcp.servers` config (JSON or JSONC). Room supports stdio commands, Streamable HTTP URLs, and explicit `type: "sse"` endpoints. `{env:NAME}` and `${NAME}` refer to variables set on `serve`. To replace automatic discovery with specific files, set `AGENT_ROOM_MCP_CONFIG` to their colon-separated paths on Linux or macOS. Files added with `share` still apply. If two files use the same server name, the later entry wins: user configs first (Cursor, Claude Desktop, Claude Code, AGY, OpenCode, then Room), then project configs, then files added with `share`. Use distinct server names for separate accounts.
+- **Native MCP client access:** Use `./src/cli.ts mcp <server-name> --room <id>` for stdio, or `/mcp/<server-name>?room=<id>` for HTTP. An attempt token already selects the worker's room. An HTTP integration can instead send `X-Agent-Room` (a room ID) or `X-Agent-Room-Conversation` (a stable, app-prefixed ID unique to the chat).
+- **OpenCode server selection:** Set `AGENT_ROOM_OPENCODE_SERVER` on `serve` to target a specific local OpenCode server for `wake` delivery.
+- **Custom targets and defaults:** Add entries to `profiles.json` in the data directory and restart `serve`. An entry with a built-in name changes only the fields it sets:
+  ```json
+  {
+    "opencode": { "model": "openai/gpt-6.2-sol", "effort": "high" },
+    "opencode-review": { "command": "opencode", "args": ["acp"] }
+  }
+  ```
+  ACP profiles default to HTTP MCP callbacks unless `"mcp"` is set to `"stdio"` or `"none"`. `readOnlyEnv` sets environment variables for read-only attempts; the built-in `opencode` profile uses it to deny edits and bash. Room can only refuse what a harness asks about, so read-only is best effort elsewhere: AGY refuses commands but can still edit files without asking.
+- **Interruptions:** If a worker ends its turn without calling `submit` (for example, hitting a token limit), its output is recorded as `turn_ended` and you can continue it with `post`. If a daemon restart interrupts an in-flight worker, its state becomes `unknown`; use `resume` if that harness supports session resume.
+- **Tests:** Run `bun test` from the checkout directory to execute the offline ACP/MCP subprocess round-trip suite (no model credentials required).
+
+## License
+
+[MIT](LICENSE)

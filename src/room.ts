@@ -1,0 +1,494 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { isAbsolute, join } from "node:path";
+import { realpath } from "node:fs/promises";
+import { inputs, finished, type Artifact, type Attempt, type Caller, type Input, type JsonAnswer, type Operation, type Receipt, type State, type Worker, type WorkerHost } from "./api.ts";
+import { home, installed, origin, profiles } from "./config.ts";
+import { Board, newId } from "./storage.ts";
+import { attach } from "./workspace.ts";
+import { claudeReadTools, describe, startWorker } from "./workers.ts";
+import { SharedMcp } from "./shared-mcp.ts";
+
+const exec = promisify(execFile);
+type Live = { controller: AbortController; worker?: Worker; busy: boolean; token: string };
+type Interaction = { attempt: string; kind: string; details: JsonAnswer; resolve(value: JsonAnswer): void };
+const notices = new Set(["needs_input", "submitted", "turn_ended", "failed", "cancelled", "unknown"]);
+const roomAddress = (id: string) => id.startsWith("room:") ? id : `room:${id}`;
+
+export class Room {
+  board = new Board(home);
+  profiles = profiles();
+  shared = new SharedMcp(this.board.db);
+  live = new Map<string, Live>();
+  callbacks = new Map<string, string>();
+  interactions = new Map<string, Interaction & { question: string }>();
+  preparing = new Map<string, Promise<Receipt>>();
+  stopped = false;
+
+  recover() {
+    const db = this.board.db;
+    db.prepare(`UPDATE deliveries SET status='mailbox_only' WHERE status IN ('queued','sending')
+      AND entry IN (SELECT cursor FROM entries WHERE kind='needs_input')`).run();
+    db.prepare("UPDATE deliveries SET status='queued' WHERE status='sending' AND destination NOT LIKE 'attempt:%'").run();
+    db.prepare("UPDATE deliveries SET status='unknown' WHERE status='sending'").run();
+    // A queued attempt never received its prompt, so it starts a fresh session.
+    db.prepare("UPDATE attempts SET session=NULL WHERE state='queued'").run();
+    for (const row of db.query<{ id: string }, []>("SELECT id FROM attempts WHERE state IN ('queued','running','needs_input','idle','waiting_on_child')").all()) {
+      const a = this.board.attempt(row.id);
+      const parked = a.state === "idle" || a.state === "waiting_on_child";
+      if (!this.profiles[a.target]) this.publish(a, "failed", `Unknown target profile ${a.target}`, {}, "failed");
+      else if (a.state === "queued" || (!a.session && this.profiles[a.target].driver === "acp")) this.enqueue(a, this.firstPrompt(a));
+      else if (!a.resumable) this.publish(a, "failed", `Daemon restarted and ${a.target} cannot resume its session. Dispatch a new attempt.`, {}, "failed");
+      else if (!parked) this.publish(a, "unknown", "Daemon restarted; the old worker connection is gone. Resume the saved session or dispatch a new attempt.", {}, "unknown");
+    }
+    for (const row of db.query<{ entry: number }, []>("SELECT entry FROM deliveries WHERE status='queued'").all()) void this.deliver(row.entry);
+  }
+  authenticate(token: string, owner: string): Caller | undefined {
+    if (token === owner) return {};
+    const id = this.callbacks.get(token);
+    if (id) return { attempt: this.board.attempt(id) };
+  }
+  roomFor(caller: Caller, requested?: string, inherited?: string) {
+    const choices = [caller.attempt?.room, inherited, caller.room, requested]
+      .filter((id): id is string => id !== undefined)
+      .map(roomAddress);
+    const [selected] = choices;
+    if (choices.some(room => room !== selected)) throw new Error(`Conflicting rooms: ${choices.join(", ")}`);
+    if (caller.attempt || inherited) return selected;
+
+    const conversation = caller.openCodeSession ? `opencode:${caller.openCodeSession}` : caller.conversation;
+    if (!conversation) return selected ?? newId("room");
+    const db = this.board.db;
+    const current = db.query<{ room: string }, [string]>("SELECT room FROM conversation_rooms WHERE conversation=?").get(conversation);
+    if (current && (!selected || selected === current.room)) return current.room;
+    const room = selected ?? newId("room");
+    db.prepare("INSERT INTO conversation_rooms(conversation,room) VALUES(?,?) ON CONFLICT(conversation) DO UPDATE SET room=excluded.room")
+      .run(conversation, room);
+    return room;
+  }
+  firstPrompt(a: Attempt) {
+    const history = this.board.db.prepare("SELECT 1 FROM attempts WHERE work=? AND id<>? LIMIT 1").get(a.work, a.id)
+      ? ` This is a handoff. Read ${a.work} with read for prior attempts, findings, and artifact IDs.` : "";
+    if (this.profiles[a.target].mcp === "none") return `${a.goal}\n\n${a.work} (${a.id}). Return your findings in your final message.`;
+    const readOnly = a.permissions === "read_only" ? " This attempt is read-only: Agent Room refuses file edits and shell commands, so use read and search tools." : "";
+    return `${a.goal}\n\nYour Agent Room assignment is ${a.work} (${a.id}).${history}${readOnly} Use the agent_room tools to ask the requester, delegate, or post findings. When finished call submit with the answer and any relevant workspace files.`;
+  }
+  async call(name: Operation, raw: unknown, caller: Caller, signal: AbortSignal) {
+    switch (name) {
+      case "targets": {
+        const { target } = inputs.targets.parse(raw);
+        if (!target) return Object.entries(this.profiles).map(([name, p]) => ({ name, ...p, installed: installed(p.command) }));
+        const profile = this.profiles[target];
+        if (!profile) throw new Error(`Unknown target ${target}`);
+        return { name: target, ...profile, available: await describe(profile) };
+      }
+      case "context": return { room: this.roomFor(caller, inputs.context.parse(raw).room) };
+      case "mcp_share": {
+        if (caller.attempt) throw new Error("Publish workstation configuration from an installation connection");
+        return this.shared.refresh(inputs.mcp_share.parse(raw).file);
+      }
+      case "mcp_list": {
+        const { server, room: requested } = inputs.mcp_list.parse(raw);
+        const names = this.shared.refresh();
+        if (!server) return names;
+        const room = this.roomFor(caller, requested);
+        const upstream = await this.shared.get(room, server);
+        return { ...await upstream.catalog(signal), room };
+      }
+      case "mcp_call": {
+        const { server, room: requested, ...params } = inputs.mcp_call.parse(raw);
+        const room = this.roomFor(caller, requested);
+        const upstream = await this.shared.get(room, server);
+        const result = await upstream.call(params, signal);
+        // Anonymous clients need a model-visible handle even if the upstream returns only an image.
+        if (!requested && !caller.room && !caller.attempt && !caller.openCodeSession && !caller.conversation)
+          result.content = [...result.content, { type: "text", text: `Use ${room} as the room for follow-ups and dispatch.` }];
+        return { ...result, _meta: { ...result._meta, "agent-room/room": room } };
+      }
+      case "mcp_read": {
+        const { server, uri, room: requested } = inputs.mcp_read.parse(raw);
+        const room = this.roomFor(caller, requested);
+        const upstream = await this.shared.get(room, server);
+        return { ...await upstream.client.readResource({ uri }, { signal }), room };
+      }
+      case "mcp_prompt": {
+        const { server, room: requested, ...params } = inputs.mcp_prompt.parse(raw);
+        const room = this.roomFor(caller, requested);
+        const upstream = await this.shared.get(room, server);
+        return { ...await upstream.client.getPrompt(params, { signal }), room };
+      }
+      case "dispatch": {
+        const input = inputs.dispatch.parse(raw);
+        const receipt = await this.dispatch(input, caller);
+        if (receipt.delivery === "wake" || !input.timeout_ms) return receipt;
+        return { ...receipt, ...await this.wait({ work: receipt.work, after: receipt.after, timeout_ms: input.timeout_ms }, signal) };
+      }
+      case "read": return this.read(inputs.read.parse(raw), caller);
+      case "wait": return this.wait(inputs.wait.parse(raw), signal);
+      case "post": return this.post(inputs.post.parse(raw), caller);
+      case "answer": return this.answer(inputs.answer.parse(raw), caller);
+      case "cancel": return this.cancel(inputs.cancel.parse(raw).attempt);
+      case "resume": {
+        const { attempt, text } = inputs.resume.parse(raw);
+        const a = this.board.attempt(attempt);
+        if (a.state !== "unknown" || !a.session) throw new Error("Resume needs an interrupted attempt with a saved session ID");
+        // Claim the attempt so a second resume fails and deliveries wait; a failed reconnect leaves it resumable.
+        this.board.state(a.id, "running");
+        const live = this.runtime(a.id);
+        live.busy = true;
+        try { await this.start(a, live); }
+        catch (error) { this.release(a.id); this.board.state(a.id, "unknown"); throw error; }
+        finally { live.busy = false; }
+        const entry = this.board.append(a, "resumed", text);
+        this.enqueue({ ...a, state: "running" }, text);
+        return { work: a.work, attempt: a.id, after: entry.cursor };
+      }
+      case "submit": {
+        if (!caller.attempt) throw new Error("Only a worker's bound room connection can submit its assignment");
+        return this.submit(caller.attempt, inputs.submit.parse(raw));
+      }
+      case "ask": {
+        if (!caller.attempt) throw new Error("Only a managed worker can ask its requester");
+        const { question, choices } = inputs.ask.parse(raw);
+        return this.ask(caller.attempt, "question", question, { choices }, signal);
+      }
+    }
+  }
+  dispatch(input: Input<"dispatch">, caller: Caller) {
+    const selected = input.room ?? caller.room;
+    const who = caller.attempt?.id ?? caller.openCodeSession ?? (caller.conversation && `conversation:${caller.conversation}`)
+      ?? (selected ? roomAddress(selected) : "local");
+    const key = input.request_key ?? randomUUID();
+    const handle = JSON.stringify([who, key]);
+    const pending = this.preparing.get(handle);
+    if (pending) return pending;
+    const promise = this.create(input, caller, who, key).finally(() => this.preparing.delete(handle));
+    this.preparing.set(handle, promise);
+    return promise;
+  }
+  async create(input: Input<"dispatch">, caller: Caller, who: string, key: string): Promise<Receipt> {
+    const db = this.board.db;
+    // Before room-scoped callers, named CLI dispatches were recorded under "local".
+    const prior = db.query<{ receipt: string }, [string, string, string | null]>(`SELECT receipt FROM attempts
+      WHERE request_key=?1 AND (caller=?2 OR (caller='local' AND room=?3)) ORDER BY caller=?2 DESC LIMIT 1`)
+      .get(key, who, who.startsWith("room:") ? who : null);
+    if (prior) return JSON.parse(prior.receipt);
+    const target = input.target.replace(/@workstation$/, "");
+    const profile = this.profiles[target];
+    if (!profile || !installed(profile.command)) throw new Error(`Target ${target} is unavailable. See targets.`);
+    const previous = input.work ? this.board.latest(input.work) : undefined;
+    if (previous && input.parent) throw new Error("A handoff keeps its parent; use parent only for new child work");
+    const requester = caller.attempt ?? (input.parent ? this.board.latest(input.parent) : undefined);
+    const parent = previous ? previous.parent : requester?.id ?? null;
+    const opencode = previous ? previous.opencode : caller.openCodeSession ?? null;
+    const base = previous ?? requester;
+    const directory = input.cwd ?? base?.cwd;
+    if (!directory) throw new Error("Specify cwd for the first dispatch");
+    if (!isAbsolute(directory)) throw new Error("cwd must be absolute");
+    const cwd = await realpath(directory);
+    // A worker cannot grant its children more than it was granted.
+    const mcps = caller.attempt?.mcps ?? input.mcps ?? base?.mcps ?? [];
+    const shared = this.shared.refresh();
+    const missing = mcps.filter(name => !shared.includes(name));
+    if (missing.length) throw new Error(`Unknown shared MCP servers: ${missing.join(", ")}. Shared: ${shared.join(", ") || "none"}`);
+    const permissions = caller.attempt?.permissions ?? input.permissions ?? base?.permissions ?? "ask";
+    const delivery = input.delivery ?? previous?.delivery ?? "inbox";
+    if (delivery === "wake" && !opencode && !(previous ? parent : caller.attempt))
+      throw new Error("Wake delivery requires a managed requester or an OpenCode session. Use inbox delivery from this client.");
+    const room = this.roomFor(caller, input.room, base?.room);
+    const id = newId("attempt");
+    const a: Attempt = {
+      id, cwd, work: previous?.work ?? newId("work"), room,
+      parent, mailbox: input.reply_to ?? previous?.mailbox ?? caller.attempt?.id ?? newId("mailbox"), opencode,
+      target, goal: input.goal, state: "queued", session: null, delivery,
+      model: input.model ?? profile.model ?? null, effort: input.effort ?? profile.effort ?? null, mcps, resumable: false,
+      permissions,
+    };
+    const receipt = this.board.transaction(() => {
+      const entry = this.board.append(a, "queued", a.goal);
+      const result: Receipt = { work: a.work, attempt: id, room: a.room, reply_to: a.mailbox, after: entry.cursor,
+        state: "queued", delivery, request_key: key };
+      db.prepare(`INSERT INTO attempts(id,work,room,target,goal,cwd,model,effort,permissions,mcps,parent,mailbox,delivery,opencode,session,state,caller,request_key,receipt)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, a.work, a.room, target, a.goal, a.cwd, a.model, a.effort, a.permissions, JSON.stringify(mcps),
+          a.parent, a.mailbox, delivery, a.opencode, null, "queued", who, key, JSON.stringify(result));
+      return result;
+    });
+    this.enqueue(a, this.firstPrompt(a));
+    return receipt;
+  }
+  runtime(id: string) {
+    let live = this.live.get(id);
+    if (!live) {
+      live = { controller: new AbortController(), busy: false, token: randomBytes(32).toString("hex") };
+      this.live.set(id, live);
+      this.callbacks.set(live.token, id);
+    }
+    return live;
+  }
+  enqueue(a: Attempt, text?: string) {
+    if (finished(a.state)) throw new Error(`Attempt is ${a.state}`);
+    const live = this.runtime(a.id);
+    if (!live.busy) void this.run(a, live, text);
+  }
+  async start(a: Attempt, live: Live) {
+    const profile = this.profiles[a.target];
+    if (!profile) throw new Error(`Unknown target profile ${a.target}`);
+    const host: WorkerHost = {
+      attempt: a, mcpUrl: `${origin}/mcp`, token: live.token,
+      bindSession: id => this.board.db.prepare("UPDATE attempts SET session=? WHERE id=?").run(id, a.id),
+      settings: (model, effort) => this.board.db.prepare("UPDATE attempts SET model=coalesce(?,model), effort=coalesce(?,effort) WHERE id=?").run(model, effort, a.id),
+      disconnected: () => { if (!live.busy && this.live.get(a.id) === live) this.release(a.id); },
+      trace: (kind, data) => this.board.trace(a.id, kind, data),
+      ask: (kind, text, details, requestSignal) => this.ask(a, kind, text, details, requestSignal),
+    };
+    live.worker = await startWorker(profile, host, live.controller.signal);
+    this.board.db.prepare("UPDATE attempts SET resumable=? WHERE id=?").run(Number(live.worker.canDetach), a.id);
+  }
+  async run(a: Attempt, live: Live, prompt?: string) {
+    live.busy = true;
+    const signal = live.controller.signal;
+    const db = this.board.db;
+    let deliveryCursor: number | undefined;
+    try {
+      if (!live.worker) await this.start(a, live);
+      while (!signal.aborted) {
+        if (prompt === undefined) {
+          const wake = this.board.nextDelivery(a.id);
+          if (!wake) break;
+          deliveryCursor = wake.cursor;
+          if (wake.kind === "message") {
+            const { artifacts } = JSON.parse(wake.data) as { artifacts: Artifact[] };
+            prompt = artifacts.length ? `${wake.text}\n\nAttached files: ${JSON.stringify(artifacts)}` : wake.text;
+          } else prompt = `[Agent Room · ${wake.work} · ${wake.attempt} · ${wake.kind}]\n${wake.text}\n${wake.data}`;
+        }
+        this.board.transaction(() => {
+          this.board.state(a.id, "running");
+          if (deliveryCursor !== undefined) db.prepare("UPDATE deliveries SET status='sending' WHERE entry=?").run(deliveryCursor);
+        });
+        this.board.trace(a.id, "prompt", prompt);
+        const result = await live.worker!.turn(prompt);
+        if (deliveryCursor !== undefined) {
+          db.prepare("UPDATE deliveries SET status='accepted' WHERE entry=?").run(deliveryCursor);
+          deliveryCursor = undefined;
+        }
+        if (signal.aborted || finished(this.board.attempt(a.id).state)) break;
+        prompt = undefined;
+        if (this.board.nextDelivery(a.id)) continue;
+        const children = db.query<{ id: string; state: State }, [string]>("SELECT id,state FROM attempts WHERE parent=? AND opencode IS NULL AND delivery='wake'").all(a.id);
+        const pending = [...this.interactions.values()];
+        // A child asking this parent a question is waiting on this turn; only a permission, answered by the top requester, keeps it busy.
+        const busy = children.some(c => ["queued", "running", "waiting_on_child"].includes(c.state) || (c.state === "idle" && this.board.nextDelivery(c.id))
+          || (c.state === "needs_input" && pending.some(i => i.attempt === c.id && i.kind === "permission")));
+        if (busy) this.board.state(a.id, "waiting_on_child");
+        else this.publish(a, "turn_ended", result.text || `Turn ended: ${result.stopReason}`, { stopReason: result.stopReason }, "idle");
+        break;
+      }
+    } catch (error) {
+      if (deliveryCursor !== undefined)
+        db.prepare("UPDATE deliveries SET status='unknown',error=? WHERE entry=?").run(String(error), deliveryCursor);
+      if (!signal.aborted && !finished(this.board.attempt(a.id).state))
+        this.publish(a, "failed", String(error), {}, "failed");
+    } finally {
+      live.busy = false;
+      if (live.worker?.canDetach || finished(this.board.attempt(a.id).state)) this.release(a.id);
+    }
+  }
+  release(id: string) {
+    const live = this.live.get(id);
+    if (!live) return;
+    this.callbacks.delete(live.token);
+    live.controller.abort();
+    this.live.delete(id);
+  }
+  publish(a: Attempt, kind: string, text: string, data: JsonAnswer, state?: State, artifacts: Artifact[] = [], requester = a) {
+    // Permissions belong to the worker but the actionable notice belongs to the top requester's work.
+    const entry = this.board.transaction(() => {
+      if (state) this.board.state(a.id, state);
+      if (state && finished(state) && state !== "unknown")
+        this.board.db.prepare("UPDATE deliveries SET status='mailbox_only' WHERE destination=? AND status='queued'").run(a.id);
+      this.board.recordArtifacts(artifacts);
+      if (requester.id !== a.id) this.board.append(a, kind, text, data);
+      const e = this.board.append(requester, kind, text, data);
+      if (requester.delivery === "wake" && (requester.parent || requester.opencode)) {
+        const destination = requester.opencode ?? requester.parent!;
+        this.board.queueDelivery(e.cursor, destination);
+      }
+      return e;
+    });
+    if (requester.delivery === "wake") queueMicrotask(() => { if (!this.stopped) void this.deliver(entry.cursor); });
+    this.board.trace(a.id, kind, { ...data, text });
+    if (requester.id !== a.id) this.board.trace(requester.id, kind, { ...data, text });
+    return entry;
+  }
+  async deliver(cursor: number) {
+    const db = this.board.db;
+    const row = db.query<{ destination: string; message_id: string }, [number]>("SELECT destination,message_id FROM deliveries WHERE entry=? AND status='queued'").get(cursor);
+    if (!row) return;
+    if (row.destination.startsWith("attempt:")) {
+      const parent = this.board.attempt(row.destination);
+      if (parent.state === "unknown") return; // Explicit resume drains its queued deliveries.
+      if (finished(parent.state)) db.prepare("UPDATE deliveries SET status='mailbox_only' WHERE entry=?").run(cursor);
+      else this.enqueue(parent);
+      return;
+    }
+    db.prepare("UPDATE deliveries SET status='sending' WHERE entry=?").run(cursor);
+    const entry = db.query<{ work: string; attempt: string; kind: string; text: string; data: string }, [number]>("SELECT work,attempt,kind,text,data FROM entries WHERE cursor=?").get(cursor)!;
+    const text = `[Agent Room · ${entry.work} · ${entry.attempt} · ${entry.kind}]\n${entry.text}\n${entry.data}`;
+    try {
+      const server = process.env.AGENT_ROOM_OPENCODE_SERVER;
+      await exec("opencode", ["api", ...(server ? ["--server", server] : []), "post", `/api/session/${encodeURIComponent(row.destination)}/synthetic`, "--data",
+        JSON.stringify({ id: row.message_id, text, description: `Agent Room: ${entry.kind}`, delivery: "queue" })]);
+      db.prepare("UPDATE deliveries SET status='accepted',error=NULL WHERE entry=?").run(cursor);
+    } catch (error) {
+      db.prepare("UPDATE deliveries SET status='failed',error=? WHERE entry=?").run(String(error), cursor);
+    }
+  }
+  async submit(a: Attempt, input: Input<"submit">) {
+    if (this.board.attempt(a.id).state === "submitted") return this.board.submission(a.id);
+    const artifacts = await attach(home, a.cwd, input.files);
+    const state = this.board.attempt(a.id).state;
+    if (state === "submitted") return this.board.submission(a.id);
+    if (finished(state)) throw new Error(`Attempt is ${state}`);
+    return this.publish(a, "submitted", input.text, { artifacts }, "submitted", artifacts);
+  }
+  async post(input: Input<"post">, caller: Caller) {
+    if (input.files.length && !caller.attempt) throw new Error("File attachments require a worker workspace");
+    const artifacts = caller.attempt ? await attach(home, caller.attempt.cwd, input.files) : [];
+    const target = input.to.startsWith("attempt:") ? this.board.attempt(input.to) : undefined;
+    const a = target ?? caller.attempt;
+    const reopen = target?.state === "submitted" && target.resumable;
+    if (target && finished(target.state) && !reopen) throw new Error("Start a new attempt for completed work");
+    const room = input.to.startsWith("room:") ? input.to : a?.room ?? this.roomFor(caller);
+    const entry = this.board.transaction(() => {
+      this.board.recordArtifacts(artifacts);
+      const message = this.board.append({ work: a?.work ?? "", id: a?.id ?? "", room, mailbox: input.to }, "message", input.text,
+        { artifacts, from: caller.attempt?.id ?? "local" });
+      // A follow-up continues the submitted session; its next submit publishes a new answer.
+      if (reopen) this.board.state(target.id, "idle");
+      if (target) this.board.queueDelivery(message.cursor, target.id);
+      return message;
+    });
+    if (target) void this.deliver(entry.cursor);
+    return entry;
+  }
+  async ask(a: Attempt, kind: string, question: string, details: JsonAnswer, signal: AbortSignal): Promise<JsonAnswer> {
+    const live = this.live.get(a.id);
+    if (!live || finished(this.board.attempt(a.id).state)) throw new Error("Worker is no longer active");
+    if (kind === "permission") {
+      // Room's own tools only reach Room. allow_all approves the rest; read_only approves reads and refuses the rest.
+      const tool = details.tool as { name?: string; tool_name?: string; kind?: string };
+      const options = details.options as Array<{ optionId: string; kind?: string }>;
+      const allow = options.find(o => o.kind === "allow_always") ?? options.find(o => o.kind === "allow_once");
+      const reject = options.find(o => o.kind === "reject_once") ?? options.find(o => o.kind === "reject_always");
+      const reads = ["read", "search", "fetch", "think"].includes(tool.kind ?? "") || claudeReadTools.includes(tool.tool_name ?? "");
+      const own = /^mcp_+agent_room_+\w+$/.test(tool.name ?? tool.tool_name ?? "");
+      const choice = own || a.permissions === "allow_all" || (a.permissions === "read_only" && reads) ? allow
+        : a.permissions === "read_only" ? reject : undefined;
+      if (choice) {
+        this.board.append(a, choice === allow ? "approved" : "refused", question, { kind: "permission", option: choice.optionId });
+        return { option: choice.optionId };
+      }
+    }
+    const aborted = AbortSignal.any([signal, live.controller.signal]);
+    aborted.throwIfAborted();
+    const interaction = newId("input");
+    const result = Promise.withResolvers<JsonAnswer>();
+    const abort = () => result.reject(new Error("Interaction expired"));
+    this.interactions.set(interaction, { attempt: a.id, kind, details, question, resolve: result.resolve });
+    aborted.addEventListener("abort", abort, { once: true });
+    try {
+      let requester = a;
+      if (kind === "permission") {
+        while (requester.parent && !requester.opencode) requester = this.board.attempt(requester.parent);
+      }
+      this.publish(a, "needs_input", question, { ...details, interaction, kind, sourceAttempt: a.id, sourceWork: a.work }, "needs_input", [], requester);
+      return await result.promise;
+    } finally {
+      this.interactions.delete(interaction);
+      aborted.removeEventListener("abort", abort);
+      if (!this.stopped && this.board.attempt(a.id).state === "needs_input" &&
+          !Array.from(this.interactions.values()).some(i => i.attempt === a.id)) this.board.state(a.id, "running");
+    }
+  }
+  answer(input: Input<"answer">, caller: Caller) {
+    const pending = this.interactions.get(input.interaction);
+    if (!pending) throw new Error("Interaction is already resolved or its worker disconnected");
+    const a = this.board.attempt(pending.attempt);
+    if (caller.attempt && a.parent !== caller.attempt.id) throw new Error("This question is addressed to a different requester");
+    if (input.answer === undefined) throw new Error("Supply the answer to this interaction");
+    const answer = typeof input.answer === "object" && input.answer !== null && !Array.isArray(input.answer)
+      ? input.answer as JsonAnswer : { value: input.answer };
+    if (pending.kind === "permission") {
+      const options = pending.details.options as Array<{ optionId: string }>;
+      if (!options.some(o => o.optionId === answer.option)) throw new Error("Choose one of the listed option IDs");
+    }
+    this.interactions.delete(input.interaction);
+    pending.resolve(answer);
+    this.board.trace(a.id, "answered", { interaction: input.interaction, answer, kind: pending.kind });
+    return this.board.append(a, "answered", "Interaction answered", { interaction: input.interaction, answer, kind: pending.kind });
+  }
+  cancel(id: string) {
+    const a = this.board.attempt(id);
+    if (finished(a.state)) return { attempt: id, state: a.state };
+    this.publish(a, "cancelled", "Cancelled by requester", {}, "cancelled");
+    this.release(id);
+    return { attempt: id, state: "cancelled" };
+  }
+  async read({ address, after, permissions }: Input<"read">, caller: Caller) {
+    const db = this.board.db;
+    if (!address && !caller.attempt) {
+      return db.prepare("SELECT id,work,room,target,goal,state,mailbox,cwd FROM attempts ORDER BY rowid DESC LIMIT 100").all();
+    }
+    address ??= caller.attempt!.id;
+    if (address.startsWith("artifact:")) {
+      const row = db.query<Artifact, [string]>("SELECT * FROM artifacts WHERE id=?").get(address);
+      if (!row) throw new Error(`Unknown artifact ${address}`);
+      return { ...row, download: `/artifacts/${address}`, path: join(home, "blobs", String(row.digest)) };
+    }
+    const column = address.startsWith("work:") ? "work" : address.startsWith("attempt:") ? "attempt"
+      : address.startsWith("room:") ? "room" : "recipient";
+    const entries = this.board.entries(column, address, after, permissions);
+    const result: JsonAnswer = { entries, after: entries.at(-1)?.cursor ?? after };
+    if (column === "work" || column === "attempt") {
+      const a = column === "work" ? this.board.latest(address) : this.board.attempt(address);
+      result.attempt = a;
+      result.deliveries = db.prepare("SELECT d.entry,d.status,d.error FROM deliveries d JOIN entries e ON d.entry=e.cursor WHERE e.attempt=? ORDER BY d.entry").all(a.id);
+    } else result.address = address;
+    return result;
+  }
+  async wait({ work, after, timeout_ms }: Input<"wait">, signal: AbortSignal) {
+    let cursor = after;
+    const read = () => {
+      const a = this.board.latest(work);
+      for (;;) {
+        const entries = this.board.entries("work", work, cursor);
+        const entry = entries.find(e => notices.has(e.kind));
+        if (entry) return { work, after: entry.cursor, entry, state: a.state };
+        cursor = entries.at(-1)?.cursor ?? cursor;
+        if (entries.length < 100) break;
+      }
+      if (finished(a.state) || (a.state === "idle" && !this.board.nextDelivery(a.id))) return { work, after: cursor, state: a.state };
+    };
+    const current = read();
+    if (current) return current;
+    signal.throwIfAborted();
+    const changed = Promise.withResolvers<unknown>();
+    const update = () => { const value = read(); if (value) changed.resolve(value); };
+    const abort = () => changed.reject(new Error("Wait disconnected"));
+    const timer = setTimeout(() => changed.resolve({ work, after: cursor, state: this.board.latest(work).state, timeout: true }), timeout_ms);
+    this.board.changes.on(work, update);
+    signal.addEventListener("abort", abort, { once: true });
+    try { return await changed.promise; }
+    finally {
+      clearTimeout(timer);
+      this.board.changes.off(work, update);
+      signal.removeEventListener("abort", abort);
+    }
+  }
+  close() {
+    this.stopped = true;
+    for (const id of this.live.keys()) this.release(id);
+  }
+}

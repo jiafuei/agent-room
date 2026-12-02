@@ -1,0 +1,35 @@
+{
+  "name": "agent-room",
+  "version": "0.1.0",
+  "description": "A local message board and session host for coding agents",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agent-room": "src/cli.ts"
+  },
+  "files": [
+    "web",
+    "src",
+    "README.md",
+    "LICENSE",
+    "docs"
+  ],
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "packageManager": "bun@1.4.5",
+  "scripts": {
+    "test": "bun test",
+    "start": "bun src/cli.ts"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "2.12.0",
+    "@modelcontextprotocol/client": "2.4.0",
+    "@modelcontextprotocol/server": "2.4.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}
