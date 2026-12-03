@@ -10,9 +10,11 @@ import type { Profile } from "./config.ts";
 // A read-only Claude worker gets only these built-in tools; Room refuses any other permission request.
 export const claudeReadTools = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
 
+type Choices = { values: string[]; default?: string; hint?: string };
+
 // Starts a throwaway session to read the harness's model and effort choices.
-export async function describe(profile: Profile) {
-  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku", "or a full model ID"] },
+export async function describe(profile: Profile): Promise<{ model?: Choices; effort?: Choices }> {
+  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
   const child = spawn(profile.command, profile.args, { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"] });
   const connection = new ClientApp({ name: "agent-room" }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
@@ -58,7 +60,7 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
     } else if (update.sessionUpdate === "plan") {
       host.trace("plan", update.entries);
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      host.trace("tool", { id: update.toolCallId, title: update.title, status: update.status });
+      host.trace("tool", { id: update.toolCallId, name: update.name, kind: update.kind, title: update.title, status: update.status });
     }
   });
   app.onRequest("session/request_permission", async ({ params, signal: requestSignal }) => {
@@ -172,7 +174,7 @@ function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv
             }
             for (const part of parts) {
               if (part.type === "thinking") host.trace("thought", part.thinking);
-              if (part.type === "tool_use") host.trace("tool", { title: part.name });
+              if (part.type === "tool_use") host.trace("tool", { id: part.id, name: part.name, title: part.name });
             }
           }
           if (event.type === "result") {

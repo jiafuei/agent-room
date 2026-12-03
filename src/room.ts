@@ -77,11 +77,31 @@ export class Room {
   async call(name: Operation, raw: unknown, caller: Caller, signal: AbortSignal) {
     switch (name) {
       case "targets": {
-        const { target } = inputs.targets.parse(raw);
-        if (!target) return Object.entries(this.profiles).map(([name, p]) => ({ name, ...p, installed: installed(p.command) }));
+        const { target, query, full, all } = inputs.targets.parse(raw);
+        if (!target && query) throw new Error("Specify a target to search its model IDs");
+        if (!target) {
+          const targets = Object.entries(this.profiles).map(([name, p]) => ({ name, installed: installed(p.command) }));
+          if (all) return targets;
+          return targets.filter(t => t.installed).map(t => t.name);
+        }
         const profile = this.profiles[target];
-        if (!profile) throw new Error(`Unknown target ${target}`);
-        return { name: target, ...profile, available: await describe(profile) };
+        if (!profile) throw new Error(`Unknown target ${target}. Use targets to list installed names.`);
+        const { command, args } = profile;
+        if (!installed(command)) return { name: target, command, installed: false, message: `Launch command not found: ${command}` };
+        const { model, effort } = await describe(profile);
+        const limit = 20;
+        if (query) {
+          const term = query.toLowerCase();
+          const matches = model?.values.filter(id => id.toLowerCase().includes(term)) ?? [];
+          return matches.length > limit ? { models: matches.slice(0, limit), total: matches.length } : { models: matches };
+        }
+        const modelChoices = model && !full && model.values.length > limit
+          ? { total: model.values.length, hint: `Search with query (CLI: targets ${target} --query <text>).` }
+          : model;
+        return { name: target, command, args, available: {
+          model: model && { ...modelChoices, default: profile.model ?? model.default },
+          effort: effort && { ...effort, default: profile.effort ?? effort.default },
+        } };
       }
       case "context": return { room: this.roomFor(caller, inputs.context.parse(raw).room) };
       case "mcp_share": {
@@ -176,7 +196,8 @@ export class Room {
     if (prior) return JSON.parse(prior.receipt);
     const target = input.target.replace(/@workstation$/, "");
     const profile = this.profiles[target];
-    if (!profile || !installed(profile.command)) throw new Error(`Target ${target} is unavailable. See targets.`);
+    if (!profile) throw new Error(`Unknown target ${target}. Use targets to list installed names.`);
+    if (!installed(profile.command)) throw new Error(`Target ${target} needs the missing command ${profile.command}. Use targets to choose an installed target.`);
     const previous = input.work ? this.board.latest(input.work) : undefined;
     if (previous && input.parent) throw new Error("A handoff keeps its parent; use parent only for new child work");
     const requester = caller.attempt ?? (input.parent ? this.board.latest(input.parent) : undefined);

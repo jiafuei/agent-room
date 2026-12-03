@@ -17,7 +17,7 @@ const help = `Agent Room · local cross-harness dispatch
   agent-room mcps [SERVER] [--room ID]     List shared servers or inspect one's catalog
   agent-room share FILE                    Share all servers in another MCP config
   agent-room board                         Print the private local board URL
-  agent-room targets [TARGET]              List harnesses, or one target's model and effort values
+  agent-room targets [--all | TARGET [--query TEXT]]  List installed targets, inspect a target or search model IDs
   agent-room dispatch TARGET GOAL [--cwd DIR] [--model ID] [--effort LEVEL] [--read-only | --allow-all]
                      [--mcp NAME ...] [--work ID] [--room ID] [--key KEY]
   agent-room inbox [MAILBOX]               Recent work or mailbox entries
@@ -46,6 +46,9 @@ async function joinAttempt(id: string) {
   const response = await fetch(`${origin}/events/${encodeURIComponent(id)}`, { timeout: false, headers: { Authorization: `Bearer ${clientToken()}` } });
   if (!response.ok) throw new Error((await response.json()).error);
   let buffer = "";
+  const shownTools = new Map<string, boolean>(); // call ID → whether its name has been shown
+  let turnText = "";
+  let midLine = false;
   for await (const chunk of response.body!.pipeThrough(new TextDecoderStream())) {
     buffer += chunk;
     let end;
@@ -54,9 +57,51 @@ async function joinAttempt(id: string) {
       buffer = buffer.slice(end + 2);
       const kind = lines.find(l => l.startsWith("event: "))?.slice(7);
       const payload = JSON.parse(lines.find(l => l.startsWith("data: "))!.slice(6));
-      if (kind === "text") process.stdout.write(payload);
-      else if (kind === "thought") process.stdout.write(`\x1b[2m${payload}\x1b[0m`);
-      else console.log(`\n[${kind}] ${typeof payload === "string" ? payload : JSON.stringify(payload)}`);
+      if (kind === "prompt") {
+        turnText = "";
+        shownTools.clear();
+        continue;
+      }
+      if (kind === "text") {
+        turnText += payload;
+        process.stdout.write(payload);
+        if (payload) midLine = !payload.endsWith("\n");
+        continue;
+      }
+      if (kind === "tool" && payload.id) {
+        const named = shownTools.get(payload.id);
+        if (named || (named === false && !payload.name)) continue;
+        shownTools.set(payload.id, Boolean(payload.name));
+      }
+      if (midLine) process.stdout.write("\n");
+      midLine = false;
+      if (kind === "thought") console.log("Thinking…");
+      else if (kind === "tool") {
+        // Older Claude traces stored the name as a title and had no call ID.
+        const name = payload.name || payload.kind || (!payload.id && payload.title);
+        console.log(name ? `Tool: ${name}` : "Using tool…");
+      } else if (kind === "session") {
+        console.log(`[session] ${payload.attempt} (${payload.state}) ${payload.cwd}`);
+      } else if (kind === "submitted" || kind === "turn_ended") {
+        console.log(`[${kind}]${payload.stopReason ? ` ${payload.stopReason}` : ""}`);
+        if (payload.text && payload.text.trim() !== turnText.trim()) console.log(payload.text);
+        for (const file of payload.artifacts ?? []) console.log(`${file.filename} (${file.id})`);
+      } else if (kind === "plan") {
+        const active = payload.find((step: { status: string }) => step.status === "in_progress");
+        console.log(`[plan] ${active?.content ?? `${payload.length} steps`}`);
+      } else if (kind === "needs_input" && ["permission", "question", "form"].includes(payload.kind)) {
+        console.log(`[${payload.kind}] ${payload.interaction}: ${payload.text}`);
+        if (payload.tool) console.log(JSON.stringify(payload.tool));
+        for (const option of payload.options ?? []) console.log(`  ${option.optionId}: ${option.name}`);
+        for (const choice of payload.choices ?? []) console.log(`  ${choice}`);
+        if (payload.schema) console.log(JSON.stringify(payload.schema));
+      } else if (kind === "answered") {
+        console.log(`[answered] ${payload.interaction}`);
+      } else if (kind === "failed" || kind === "cancelled" || kind === "unknown") {
+        console.log(`[${kind}] ${payload.text}`);
+      } else {
+        console.log(`[${kind}] ${typeof payload === "string" ? payload : JSON.stringify(payload)}`);
+      }
     }
   }
 }
@@ -86,6 +131,7 @@ async function main(argv: string[]) {
     cwd: { type: "string" }, room: { type: "string" }, work: { type: "string" }, key: { type: "string" },
     model: { type: "string" }, effort: { type: "string" }, "allow-all": { type: "boolean" }, "read-only": { type: "boolean" },
     mcp: { type: "string", multiple: true },
+    query: { type: "string" }, all: { type: "boolean" },
     permissions: { type: "boolean" }, after: { type: "string" }, timeout: { type: "string" },
   } });
   const [address, ...rest] = positionals;
@@ -95,15 +141,32 @@ async function main(argv: string[]) {
     case "context": op = "context"; input = { room: address }; break;
     case "mcps": op = "mcp_list"; input = { server: address, room: values.room }; break;
     case "share": op = "mcp_share"; input = { file: resolve(required(address, "MCP config file")) }; break;
-    case "targets": op = "targets"; input = { target: address }; break;
+    case "targets": op = "targets"; input = { target: address, query: values.query, all: values.all }; break;
     case "dispatch": {
-      console.error("Dispatching; Ctrl-C stops waiting, not the worker");
-      const result = await remote("/api/dispatch", { target: required(address, "target"), goal: required(text, "goal"),
+      const receipt = await remote("/api/dispatch", { target: required(address, "target"), goal: required(text, "goal"),
         cwd: values.cwd || !values.work ? resolve(values.cwd ?? ".") : undefined,
         model: values.model, effort: values.effort, mcps: values.mcp,
         permissions: values["allow-all"] ? "allow_all" : values["read-only"] ? "read_only" : undefined,
-        request_key: values.key, work: values.work, room: values.room, timeout_ms: 2147483647 });
-      console.log(JSON.stringify(result, null, 2));
+        request_key: values.key, work: values.work, room: values.room, timeout_ms: 0 });
+      if (receipt.delivery === "wake") {
+        console.log(JSON.stringify(receipt, null, 2));
+        return;
+      }
+      console.error(`Ctrl-C stops waiting; the worker continues.\n  agent-room wait ${receipt.work} --after ${receipt.after}\n  agent-room join ${receipt.attempt}`);
+      const start = Date.now();
+      const timer = process.stderr.isTTY && setInterval(() => {
+        process.stderr.write(`\rWaiting for ${address}: ${Math.floor((Date.now() - start) / 1000)}s`);
+      }, 1000);
+      let result;
+      try {
+        result = await remote("/api/wait", { work: receipt.work, after: receipt.after, timeout_ms: 2147483647 });
+      } finally {
+        if (timer) {
+          clearInterval(timer);
+          process.stderr.write("\r\x1b[2K");
+        }
+      }
+      console.log(JSON.stringify({ ...receipt, ...result }, null, 2));
       return;
     }
     case "read": case "inbox": op = "read"; input = { address, after: Number(values.after ?? 0), permissions: values.permissions }; break;
@@ -125,7 +188,10 @@ async function main(argv: string[]) {
     }
     default: throw new Error(`Unknown command ${cmd}; see agent-room --help`);
   }
-  console.log(JSON.stringify(await remote(`/api/${op}`, input), null, 2));
+  const result = await remote(`/api/${op}`, input);
+  if (cmd === "targets" && !address && !values.all && Array.isArray(result) && !result.length)
+    console.error("No installed targets. Run agent-room targets --all to see configured targets.");
+  console.log(JSON.stringify(result, null, 2));
 }
 
 main(process.argv.slice(2)).catch(error => {

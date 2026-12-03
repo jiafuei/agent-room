@@ -5,7 +5,6 @@ type Row = Pick<Attempt, "id" | "work" | "room" | "target" | "goal" | "state" | 
 };
 type Pending = { id: string; attempt: string; work: string; kind: string; question: string; details: any };
 type Work = { id: string; attempts: Row[]; latest: Row; parent: string | null; children: Work[]; rolled: State; archived: boolean };
-type Target = { name: string; installed: boolean; model?: string; effort?: string };
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 function h<K extends keyof HTMLElementTagNameMap>(tag: K, props: Record<string, any> = {}, ...kids: (Node | string | null | undefined | false)[]) {
@@ -113,7 +112,7 @@ let attempts: Row[] = [];
 let pending: Pending[] = [];
 let works = new Map<string, Work>();
 let roots: Work[] = [];
-let targets: Target[] = [];
+let targets: string[] = [];
 const attemptWork = new Map<string, string>();
 const collapsed = new Set<string>(JSON.parse(localStorage.getItem("ar:collapsed") ?? "[]"));
 let filter = "all", query = "";
@@ -331,7 +330,7 @@ function renderDock(a: Row) {
   dockMode = mode;
   const extra: HTMLElement[] = [];
   if (mode === "handoff") extra.push(h("select", { id: "dock-target", "aria-label": "Agent" },
-    ...targets.filter(t => t.installed).map(t => h("option", { value: t.name, selected: t.name === a.target }, t.name))));
+    ...targets.map(name => h("option", { value: name, selected: name === a.target }, name))));
   extra.push(h("button", { class: "btn primary", id: "dock-send" }, mode === "resume" ? "Resume" : mode === "handoff" ? "Hand off" : "Send"));
   $("dock-extra").replaceChildren(h("div", { style: "display:flex;gap:6px" }, ...extra));
 }
@@ -799,7 +798,7 @@ function attemptStep(step: number) {
 const describe = new Map<string, Promise<any>>();
 async function loadChoices(target: string) {
   const form = $<HTMLFormElement>("dispatch-form");
-  if (!describe.has(target)) describe.set(target, api("/api/targets", { target }));
+  if (!describe.has(target)) describe.set(target, api("/api/targets", { target, full: true }));
   const note = $("dispatch-note");
   note.textContent = `Loading ${target}'s models…`;
   try {
@@ -809,8 +808,8 @@ async function loadChoices(target: string) {
     const efforts: string[] = info.available?.effort?.values ?? [];
     $("models").replaceChildren(...models.map(v => h("option", { value: v })));
     $("efforts").replaceChildren(...efforts.map(v => h("option", { value: v })));
-    (form.model as HTMLInputElement).placeholder = info.model ?? info.available?.model?.default ?? "harness default";
-    (form.effort as HTMLInputElement).placeholder = info.effort ?? info.available?.effort?.default ?? "default";
+    (form.model as HTMLInputElement).placeholder = info.available?.model?.default ?? "harness default";
+    (form.effort as HTMLInputElement).placeholder = info.available?.effort?.default ?? "default";
     note.textContent = models.length ? `${models.length} models · ${efforts.length ? efforts.join(", ") : "no effort setting"}` : "Model and effort are free text for this agent.";
   } catch (error) {
     describe.delete(target);
@@ -825,8 +824,9 @@ function openDispatch(prefill: { work?: string } = {}) {
   form.work.value = w?.id ?? "";
   $("dispatch-title").textContent = w ? `Hand off · ${w.latest.goal.slice(0, 48)}` : "Dispatch work";
   const select = form.target as HTMLSelectElement;
-  select.replaceChildren(...targets.filter(t => t.installed).map(t => h("option", { value: t.name }, t.name)));
-  select.value = (w ? targets.find(t => t.installed && t.name !== w.latest.target)?.name : localStorage.getItem("ar:target")) ?? select.value;
+  select.replaceChildren(...targets.map(name => h("option", { value: name }, name)));
+  const preferred = w ? targets.find(name => name !== w.latest.target) : localStorage.getItem("ar:target");
+  if (preferred && targets.includes(preferred)) select.value = preferred;
   const dirs = [...new Set([...JSON.parse(localStorage.getItem("ar:dirs") ?? "[]"), ...attempts.map(a => a.cwd)])].slice(0, 12);
   $("dirs").replaceChildren(...dirs.map(d => h("option", { value: d })));
   const cwd = form.cwd as HTMLInputElement;
@@ -837,6 +837,7 @@ function openDispatch(prefill: { work?: string } = {}) {
   dialog.showModal();
   (form.goal as HTMLTextAreaElement).focus();
   if (select.value) void loadChoices(select.value);
+  else $("dispatch-note").textContent = "No installed targets. Run agent-room targets --all to see configured targets.";
 }
 $<HTMLFormElement>("dispatch-form").addEventListener("change", e => {
   if ((e.target as HTMLElement).getAttribute("name") === "target") void loadChoices((e.target as HTMLSelectElement).value);
@@ -1006,7 +1007,7 @@ function watchBoard() {
 }
 async function start() {
   if (!token) throw Error("Run agent-room board and open the private link it prints.");
-  targets = await api<Target[]>("/api/targets", {});
+  targets = await api<string[]>("/api/targets", {});
   await loadBoard();
   watchBoard();
   // Keeps relative times fresh and recovers if a change notification was missed.

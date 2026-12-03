@@ -5,7 +5,12 @@ const id = z.string().min(1);
 const room = id.optional().describe("Room ID. Reuse the returned ID when your client has no chat identity.");
 const attachments = z.array(z.string()).default([]).describe("Files relative to the worker workspace to attach by value.");
 export const inputs = {
-  targets: z.object({ target: id.optional().describe("Start the target once and list its model and effort values.") }),
+  targets: z.object({
+    all: z.boolean().optional().describe("List all configured targets with installation status."),
+    target: id.optional().describe("Target profile to inspect."),
+    query: id.optional().describe("Case-insensitive substring of a model ID. Requires target."),
+    full: z.boolean().optional().describe("Return the complete model list instead of a summary."),
+  }),
   context: z.object({ room }),
   mcp_list: z.object({ server: id.optional(), room }),
   mcp_share: z.object({ file: id.describe("Absolute path to a workstation MCP configuration file.") }),
@@ -41,7 +46,7 @@ export const inputs = {
 export type Operation = keyof typeof inputs;
 export type Input<K extends Operation> = z.infer<(typeof inputs)[K]>;
 export const descriptions: Record<Operation, string> = {
-  targets: "List coding harnesses and their launch commands. Name a target to list its model and effort values.",
+  targets: "List installed target names. Set all to include missing targets. Name a target for launch details, defaults and effort values; use query to find model IDs.",
   context: "Get this chat's room ID, or pass a room ID to join it. Clients without a chat identity must pass the returned room on subsequent calls.",
   mcp_list: "List shared MCP servers, or give a server name to discover its tools, prompts, resources and URI templates.",
   mcp_share: "Publish all servers from another local MCP configuration to every connected agent. Use from the originating chat.",

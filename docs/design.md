@@ -89,7 +89,7 @@ The tools below belong to Agent Room. The CLI exposes the same operations and pr
 
 | Tool | Effect |
 | --- | --- |
-| `targets` | List target profiles, commands, adapter settings, and executable availability. The README records which paths have been tested with real harnesses. |
+| `targets` | List installed target names, or all configured names and executable availability with `all: true`. Inspect a named profile for its command and settings. |
 | `dispatch` | With a goal, create work and its first attempt. With a parent work ID, create child work. With an existing work ID, start a new attempt on that same work (handoff or retry). Commit a durable receipt before running the agent, then wait for the first notice like `wait` (up to `timeout_ms`; 0 or wake delivery returns the receipt at once). |
 | `read` | Read a task, room timeline or mailbox after a cursor. Entries contain artifact references; read an artifact by ID to fetch its contents or a download link. |
 | `wait` | `wait(work, after, timeout_ms)` returns the next actionable entry after the cursor and the new cursor. These entries include a pending question, a submitted result, an unsubmitted final message, failure, cancellation, or an unknown outcome. A bounded timeout returns the current status and cursor. |
