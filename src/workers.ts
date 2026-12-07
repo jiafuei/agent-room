@@ -16,7 +16,8 @@ type Choices = { values: string[]; default?: string; hint?: string };
 export async function describe(profile: Profile): Promise<{ model?: Choices; effort?: Choices }> {
   if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
-  const child = spawn(profile.command, profile.args, { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"] });
+  const child = spawn(profile.command, profile.args, { cwd: tmpdir(), env: { ...process.env, ...profile.env },
+    stdio: ["pipe", "pipe", "ignore"] });
   const connection = new ClientApp({ name: "agent-room" }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
   try {
     await connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
@@ -42,7 +43,7 @@ function mcpEndpoints(host: WorkerHost) {
 
 export async function startWorker(profile: Profile, host: WorkerHost, signal: AbortSignal): Promise<Worker> {
   const { attempt, token, mcpUrl } = host;
-  const env = { ...process.env, ...(attempt.permissions === "read_only" ? profile.readOnlyEnv : {}), AGENT_ROOM_TOKEN: token };
+  const env = { ...process.env, ...profile.env, ...(attempt.permissions === "read_only" ? profile.readOnlyEnv : {}), AGENT_ROOM_TOKEN: token };
   if (profile.driver === "claude") return claudeWorker(profile, host, env, signal);
 
   const child = spawn(profile.command, profile.args, { cwd: attempt.cwd, env, stdio: "pipe" });

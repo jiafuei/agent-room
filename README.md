@@ -162,10 +162,10 @@ Direct HTTP clients authenticate with `Authorization: Bearer <token>` using the 
   ```json
   {
     "opencode": { "model": "openai/gpt-6.2-sol", "effort": "high" },
-    "opencode-review": { "command": "opencode", "args": ["acp"] }
+    "opencode-review": { "command": "opencode", "args": ["acp"], "env": { "OPENCODE_CONFIG": "/path/to/review.json" } }
   }
   ```
-  ACP profiles default to HTTP MCP callbacks unless `"mcp"` is set to `"stdio"` or `"none"`. `readOnlyEnv` sets environment variables for read-only attempts; the built-in `opencode` profile uses it to deny edits and bash. Room can only refuse what a harness asks about, so read-only is best effort elsewhere: AGY refuses commands but can still edit files without asking.
+  ACP profiles default to HTTP MCP callbacks unless `"mcp"` is set to `"stdio"` or `"none"`. `env` sets environment variables for every launch of the harness, on top of the `serve` environment. `readOnlyEnv` adds variables for read-only attempts and wins over `env`; the built-in `opencode` profile uses it to deny edits and bash. Room can only refuse what a harness asks about, so read-only is best effort elsewhere: AGY refuses commands but can still edit files without asking.
 - **Interruptions:** If a worker ends its turn without calling `submit` (for example, hitting a token limit), its output is recorded as `turn_ended` and you can continue it with `post`. If a daemon restart interrupts an in-flight worker, its state becomes `unknown`; use `resume` if that harness supports session resume.
 - **Tests:** Run `bun test` from the checkout directory to execute the offline ACP/MCP subprocess round-trip suite (no model credentials required).
 

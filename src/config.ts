@@ -12,6 +12,8 @@ export const profile = z.object({
   command: z.string(), args: z.array(z.string()).default([]),
   authMethod: z.string().optional(), mcp: z.enum(["http", "stdio", "none"]).default("http"),
   model: z.string().optional(), effort: z.string().optional(),
+  // Environment for every launch of this harness.
+  env: z.record(z.string(), z.string()).default({}),
   // Environment for read-only attempts that makes the harness ask before writing, so Room can refuse.
   readOnlyEnv: z.record(z.string(), z.string()).default({}),
 });
