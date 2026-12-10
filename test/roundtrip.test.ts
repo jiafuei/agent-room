@@ -1,6 +1,6 @@
 import { test, onTestFinished } from "bun:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtemp, writeFile, mkdir, rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,6 +8,9 @@ import { once } from "node:events";
 import { createServer, type AddressInfo } from "node:net";
 import { createInterface } from "node:readline";
 import type { Entry, Operation, Receipt } from "../src/api.ts";
+import { profiles } from "../src/config.ts";
+import { Board } from "../src/storage.ts";
+import { SharedMcp } from "../src/shared-mcp.ts";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
@@ -226,4 +229,238 @@ test("nested permissions, handoffs and queued wakes return to the original reque
   assert.equal(result.entry.text, "Delivered to original requester");
   assert.equal(result.entry.recipient, parent.reply_to);
   assert.equal((await call("read", { address: "room:reports" })).entries[0].text, "Evidence from the replacement");
+}, 30000);
+
+async function freePort() {
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const port = (socket.address() as AddressInfo).port;
+  await new Promise<void>(resolve => socket.close(() => resolve()));
+  return port;
+}
+
+test("MCP and CLI auto-start the daemon, persist board token, and support status/restart/stop", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-room-autostart-"));
+  const home = join(root, "room");
+  const port = await freePort();
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, XDG_CONFIG_HOME: join(root, ".config"),
+    AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(port) };
+  for (const key of ["AGENT_ROOM_MCP_CONFIG", "AGENT_ROOM_TOKEN", "AGENT_ROOM_NO_AUTOSTART", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID"]) {
+    delete env[key];
+  }
+  onTestFinished(async () => {
+    spawnSync(process.execPath, [cli, "stop"], { env });
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const before = spawnSync(process.execPath, [cli, "status"], { env, encoding: "utf8" });
+  assert.equal(before.status, 1);
+  assert.equal(JSON.parse(before.stdout).running, false);
+
+  const client = new Client({ name: "autostart-mcp", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "mcp"], env: env as Record<string, string> }));
+  try {
+    const res = await client.callTool({ name: "targets", arguments: {} });
+    assert.ok(!res.isError, JSON.stringify(res));
+  } finally {
+    await client.close();
+  }
+
+  const running = spawnSync(process.execPath, [cli, "status"], { env, encoding: "utf8" });
+  assert.equal(running.status, 0, running.stderr);
+  const statusJson = JSON.parse(running.stdout);
+  assert.equal(statusJson.running, true);
+  assert.ok(statusJson.pid > 0);
+
+  const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
+  const tokenMatch = html.match(/<meta name="room-token" content="([^"]+)"/);
+  assert.ok(tokenMatch?.[1], "Expected injected meta room-token");
+  const boardToken = tokenMatch[1];
+  const boardRes = await fetch(`http://127.0.0.1:${port}/board`, { headers: { Authorization: `Bearer ${boardToken}` } });
+  assert.equal(boardRes.status, 200);
+
+  const restarted = spawnSync(process.execPath, [cli, "restart"], { env, encoding: "utf8" });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.notEqual(JSON.parse(restarted.stdout).pid, statusJson.pid);
+  const boardAfterRestart = await fetch(`http://127.0.0.1:${port}/board`, { headers: { Authorization: `Bearer ${boardToken}` } });
+  assert.equal(boardAfterRestart.status, 200);
+
+  const stopped = spawnSync(process.execPath, [cli, "stop"], { env, encoding: "utf8" });
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.equal(JSON.parse(stopped.stdout).stopped, true);
+  const after = spawnSync(process.execPath, [cli, "status"], { env, encoding: "utf8" });
+  assert.equal(after.status, 1);
+}, 30000);
+
+test("profiles.json hot-reloads, project MCPs follow caller cwd, and Claude guards non-JSON stdout", async () => {
+  const { call, root, env } = await startRoom();
+  const home = env.AGENT_ROOM_HOME!;
+  const port = env.AGENT_ROOM_PORT!;
+  const token = (await readFile(join(home, "token"), "utf8")).trim();
+
+  const beforeTargets = await call("targets", {}) as string[];
+  assert.ok(beforeTargets.includes("fixture"));
+  assert.ok(!beforeTargets.includes("fake-claude"));
+  const fakeClaude = join(root, "fake-claude.ts");
+  await writeFile(fakeClaude, `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) break;
+    console.log("WARN: non-json noise on stdout");
+    console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "c-sess-1", model: "sonnet" }));
+    console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "Claude ok" }] } }));
+    console.log(JSON.stringify({ type: "result", subtype: "success", stop_reason: "end_turn", result: "Claude ok" }));
+  `);
+  assert.equal(profiles().claude.env.CLAUDE_CODE_ENTRYPOINT, "agent-room");
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    claude: { env: { CLAUDE_CODE_ENTRYPOINT: "custom" } },
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")] },
+    "fake-claude": { driver: "claude", command: process.execPath, args: [fakeClaude] },
+  }));
+  const customClaudeEnv = spawnSync(process.execPath, ["-e", 'import { profiles } from "./src/config.ts"; console.log(JSON.stringify(profiles().claude.env));'],
+    { env: { ...process.env, AGENT_ROOM_HOME: home }, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(customClaudeEnv.stdout), { CLAUDE_CODE_ENTRYPOINT: "custom" });
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    claude: { env: {} },
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")] },
+    "fake-claude": { driver: "claude", command: process.execPath, args: [fakeClaude] },
+  }));
+  const clearedClaudeEnv = spawnSync(process.execPath, ["-e", 'import { profiles } from "./src/config.ts"; console.log(JSON.stringify(profiles().claude.env));'],
+    { env: { ...process.env, AGENT_ROOM_HOME: home }, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(clearedClaudeEnv.stdout), {});
+  const afterTargets = await call("targets", {}) as string[];
+  assert.ok(afterTargets.includes("fake-claude"));
+  assert.ok(afterTargets.includes("fixture"));
+
+  const claudeRun = await call("dispatch", { target: "fake-claude", goal: "Say ok", cwd: root });
+  assert.equal(claudeRun.entry.kind, "turn_ended");
+  assert.equal(claudeRun.entry.text, "Claude ok");
+
+  // Streaming partial messages + tool_use input + tool_result completion traces.
+  const streamClaude = join(root, "stream-claude.ts");
+  await writeFile(streamClaude, `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) break;
+    const emit = (obj: unknown) => console.log(JSON.stringify(obj));
+    emit({ type: "system", subtype: "init", session_id: "c-stream-1", model: "sonnet" });
+    emit({ type: "stream_event", event: { type: "message_start" } });
+    emit({ type: "stream_event", event: { type: "content_block_start", content_block: { type: "tool_use", id: "t1", name: "Read" } } });
+    emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Checking " } } });
+    emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "file" } } });
+    emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Stream " } } });
+    emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "ok" } } });
+    emit({ type: "assistant", message: { content: [
+      { type: "thinking", thinking: "Checking file" },
+      { type: "tool_use", id: "t1", name: "Read", input: { file_path: "package.json" } },
+      { type: "text", text: "Stream ok" },
+    ] } });
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "t1", is_error: false }] } });
+    emit({ type: "result", subtype: "success", stop_reason: "end_turn", result: "Stream ok" });
+  `);
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")] },
+    "fake-claude": { driver: "claude", command: process.execPath, args: [fakeClaude] },
+    "stream-claude": { driver: "claude", command: process.execPath, args: [streamClaude] },
+  }));
+  const streamRun = await call("dispatch", { target: "stream-claude", goal: "Read package.json", cwd: root });
+  assert.equal(streamRun.entry.text, "Stream ok");
+  const streamEvents = await (await fetch(`http://127.0.0.1:${port}/events/${encodeURIComponent(streamRun.attempt)}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).body!.getReader().read();
+  const sseText = new TextDecoder().decode(streamEvents.value);
+  const sseLines = sseText.split("\n\n").filter(Boolean);
+  const parsed = sseLines.map(block => ({
+    event: block.split("\n").find(l => l.startsWith("event: "))?.slice(7),
+    data: JSON.parse(block.split("\n").find(l => l.startsWith("data: "))!.slice(6)),
+  }));
+  const textEvents = parsed.filter(e => e.event === "text");
+  const thoughtEvents = parsed.filter(e => e.event === "thought");
+  const toolEvents = parsed.filter(e => e.event === "tool");
+  assert.equal(textEvents.map(e => e.data).join(""), "Stream ok");
+  assert.equal(thoughtEvents.map(e => e.data).join(""), "Checking file");
+  assert.ok(toolEvents.some(e => e.data.id === "t1" && e.data.title === "Read package.json"));
+  assert.ok(toolEvents.some(e => e.data.id === "t1" && e.data.status === "completed"));
+
+  const projA = join(root, "projA"), projB = join(root, "projB");
+  await mkdir(projA); await mkdir(projB);
+  await writeFile(join(projA, ".mcp.json"), JSON.stringify({ mcpServers: {
+    alpha: { command: process.execPath, args: [join(import.meta.dir, "fixture-mcp.ts")] },
+  } }));
+  await writeFile(join(projB, ".mcp.json"), JSON.stringify({ mcpServers: {
+    beta: { command: process.execPath, args: [join(import.meta.dir, "fixture-mcp.ts")] },
+  } }));
+
+  async function callWithCwd(op: Operation, body: object, cwd: string) {
+    const res = await fetch(`http://127.0.0.1:${port}/api/${op}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "x-agent-room-cwd": cwd },
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, data: await res.json() };
+  }
+  assert.deepEqual((await callWithCwd("mcp_list", {}, projA)).data, ["alpha"]);
+  assert.deepEqual((await callWithCwd("mcp_list", {}, projB)).data, ["beta"]);
+  assert.equal((await callWithCwd("mcp_call", { server: "alpha", name: "append", arguments: { text: "in-a" } }, projA)).status, 200);
+  assert.equal((await callWithCwd("mcp_call", { server: "beta", name: "append", arguments: { text: "in-a" } }, projA)).status, 404);
+  assert.equal((await call("targets", { target: "missing-target" }, 404)).error.includes("Unknown target"), true);
+  assert.equal((await call("read", { address: "attempt:missing" }, 404)).error.includes("Unknown attempt"), true);
+}, 30000);
+
+test("Board coalesces adjacent trace chunks and SharedMcp reaps idle room connections", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-room-hygiene-"));
+  const prevIdle = process.env.AGENT_ROOM_MCP_IDLE_MS;
+  process.env.AGENT_ROOM_MCP_IDLE_MS = "150";
+  const board = new Board(root);
+  let active = true;
+  const shared = new SharedMcp(board.db, room => room === "room:active" && active);
+  onTestFinished(async () => {
+    if (prevIdle === undefined) delete process.env.AGENT_ROOM_MCP_IDLE_MS;
+    else process.env.AGENT_ROOM_MCP_IDLE_MS = prevIdle;
+    await shared.close();
+    board.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  board.trace("attempt:1", "text", "Hello ");
+  board.trace("attempt:1", "text", "world");
+  board.trace("attempt:1", "text", "!");
+  board.trace("attempt:1", "tool", { id: "t1", name: "read" });
+  const traces = board.traces("attempt:1", 0);
+  assert.equal(traces.length, 2);
+  assert.equal(traces[0]!.kind, "text");
+  assert.equal(traces[0]!.data, "Hello world!");
+  assert.equal(traces[1]!.kind, "tool");
+
+  const cfg = join(root, "mcp.json");
+  await writeFile(cfg, JSON.stringify({ mcpServers: {
+    notebook: { command: process.execPath, args: [join(import.meta.dir, "fixture-mcp.ts")] },
+  } }));
+  shared.refresh(cfg);
+  await shared.get("room:active", "notebook");
+  await shared.get("room:idle", "notebook");
+  assert.equal(shared.stats().connections, 2);
+  await Bun.sleep(300);
+  assert.equal(shared.stats().connections, 1);
+  active = false;
+  await Bun.sleep(300);
+  assert.equal(shared.stats().connections, 0);
+}, 30000);
+
+test("concurrent workers stay isolated across rooms, MCP grants, API ops, and child permissions", async () => {
+  const { call, cwd, root } = await startRoom();
+  const config = join(root, ".config/opencode");
+  await mkdir(config, { recursive: true });
+  await writeFile(join(config, "opencode.jsonc"), JSON.stringify({ mcp: { servers: {
+    notebook: { type: "local", command: [process.execPath, join(import.meta.dir, "fixture-mcp.ts")] },
+  } } }));
+  const other = await call("dispatch", { target: "fixture", goal: "Obtain permission", cwd, timeout_ms: 0 });
+  const receipt: Receipt = await call("dispatch", { target: "fixture", goal: `Probe isolation: ${other.attempt}`, cwd, mcps: [], timeout_ms: 0 });
+  const escalated = await call("wait", { work: receipt.work, after: receipt.after });
+  assert.equal(escalated.entry.kind, "needs_input");
+  assert.equal(escalated.entry.data.kind, "permission");
+  const probe = await call("wait", { work: receipt.work, after: escalated.after });
+  assert.equal(probe.entry.kind, "submitted");
+  assert.equal(probe.entry.text, "isolation-ok");
+  const otherState = await call("read", { address: other.attempt });
+  assert.notEqual(otherState.attempt.state, "cancelled");
+  await call("cancel", { attempt: other.attempt });
 }, 30000);

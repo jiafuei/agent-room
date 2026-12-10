@@ -1,23 +1,29 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { Upstream } from "./shared-mcp.ts";
 import { makeMcp } from "./mcp.ts";
 import { inputs, type Operation } from "./api.ts";
-import { origin } from "./config.ts";
-import { serve, remote, clientToken } from "./server.ts";
+import { home, logPath, origin, port } from "./config.ts";
+import { serve, remote, clientToken, daemonHealth, ensureDaemon, stopDaemon } from "./server.ts";
 
 const help = `Agent Room · local cross-harness dispatch
 
-  agent-room serve                         Start the daemon
+  agent-room serve                         Start the daemon in the foreground
+  agent-room status                        Show background daemon status
+  agent-room stop                          Stop the background daemon
+  agent-room restart                       Restart the background daemon
+  agent-room logs [--lines N] [--follow]   Show daemon logs
   agent-room mcp [SERVER] [--room ID]      Serve room tools or a named MCP over stdio
-  agent-room context [ROOM]                 Get a room ID or join a named room
+  agent-room context [ROOM]                Get a room ID or join a named room
   agent-room mcps [SERVER] [--room ID]     List shared servers or inspect one's catalog
   agent-room share FILE                    Share all servers in another MCP config
-  agent-room board                         Print the private local board URL
-  agent-room targets [--all | TARGET [--query TEXT]]  List installed targets, inspect a target or search model IDs
+  agent-room board [--print]               Open the local board (or print its URL)
+  agent-room targets [--all | TARGET [--query TEXT] [--refresh]]  List installed targets, inspect a target or search model IDs
   agent-room dispatch TARGET GOAL [--cwd DIR] [--model ID] [--effort LEVEL] [--read-only | --allow-all]
                      [--mcp NAME ...] [--work ID] [--room ID] [--key KEY]
   agent-room inbox [MAILBOX]               Recent work or mailbox entries
@@ -30,6 +36,7 @@ const help = `Agent Room · local cross-harness dispatch
   agent-room resume ATTEMPT PROMPT          Reconnect to an interrupted harness session
   agent-room call OPERATION JSON           Use the full room tool contract
 
+Clients and MCP frontends auto-start the background daemon when needed.
 Dispatch runs the agent in --cwd (default: the current directory) and waits until it
 submits, fails or needs input; Ctrl-C stops waiting, not the worker. Continue with wait
 from the printed cursor. With --work and no --cwd, it continues in the previous attempt's
@@ -42,7 +49,54 @@ function required(value: string | undefined, name: string) {
   if (!value) throw new Error(`Expected ${name}; see agent-room --help`);
   return value;
 }
+function openBrowser(url: string) {
+  const [cmd, args] = process.platform === "darwin" ? ["open", [url]]
+    : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]]
+    : ["xdg-open", [url]];
+  try {
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+  } catch {}
+}
+async function showLogs(args: string[]) {
+  const { values } = parseArgs({ args, options: {
+    lines: { type: "string", short: "n" },
+    follow: { type: "boolean", short: "f" },
+  } });
+  if (!existsSync(logPath)) {
+    console.error(`No log file at ${logPath}`);
+    return;
+  }
+  const n = Math.max(0, Number(values.lines ?? 100));
+  const content = readFileSync(logPath, "utf8");
+  const lines = content.split("\n");
+  const tail = n === 0 ? "" : lines.slice(-n - (content.endsWith("\n") ? 1 : 0)).join("\n");
+  if (tail) process.stdout.write(tail.endsWith("\n") ? tail : `${tail}\n`);
+  if (!values.follow) return;
+  let offset = statSync(logPath).size;
+  await new Promise<void>(resolve => {
+    const timer = setInterval(() => {
+      try {
+        const size = statSync(logPath).size;
+        if (size < offset) offset = 0;
+        if (size === offset) return;
+        const fd = openSync(logPath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(size - offset);
+          const read = readSync(fd, buf, 0, buf.length, offset);
+          offset += read;
+          if (read > 0) process.stdout.write(buf.subarray(0, read));
+        } finally { closeSync(fd); }
+      } catch {}
+    }, 250);
+    const done = () => { clearInterval(timer); resolve(); };
+    process.once("SIGINT", done);
+    process.once("SIGTERM", done);
+  });
+}
 async function joinAttempt(id: string) {
+  await ensureDaemon();
   const response = await fetch(`${origin}/events/${encodeURIComponent(id)}`, { timeout: false, headers: { Authorization: `Bearer ${clientToken()}` } });
   if (!response.ok) throw new Error((await response.json()).error);
   let buffer = "";
@@ -109,13 +163,38 @@ async function main(argv: string[]) {
   const [cmd, ...args] = argv;
   if (!cmd || ["--help", "-h", "help"].includes(cmd)) { console.log(help); return; }
   if (cmd === "serve") return serve();
-  if (cmd === "board") { console.log((await remote("/board/link", {})).url); return; }
+  if (cmd === "status") {
+    const health = await daemonHealth();
+    if (health) console.log(JSON.stringify({ running: true, ...health, url: origin, log: logPath }, null, 2));
+    else {
+      console.log(JSON.stringify({ running: false, port, home, log: logPath }, null, 2));
+      process.exitCode = 1;
+    }
+    return;
+  }
+  if (cmd === "stop") { console.log(JSON.stringify(await stopDaemon(), null, 2)); return; }
+  if (cmd === "restart") {
+    await stopDaemon();
+    await ensureDaemon();
+    console.log(JSON.stringify({ running: true, ...await daemonHealth(), url: origin, log: logPath }, null, 2));
+    return;
+  }
+  if (cmd === "logs") return showLogs(args);
+  if (cmd === "board") {
+    const { values } = parseArgs({ args, options: { print: { type: "boolean" }, "no-open": { type: "boolean" } } });
+    const { url } = await remote("/board/link", {});
+    console.log(url);
+    if (!values.print && !values["no-open"] && process.stdout.isTTY) openBrowser(url);
+    return;
+  }
   if (cmd === "mcp") {
     const { positionals: [name], values: { room } } = parseArgs({ args, allowPositionals: true, options: { room: { type: "string" } } });
     if (name) {
+      await ensureDaemon();
       const headers: Record<string, string> = { Authorization: `Bearer ${clientToken()}` };
       if (room) headers["x-agent-room"] = room;
       if (process.env.CLAUDE_CODE_SESSION_ID) headers["x-agent-room-conversation"] = `claude:${process.env.CLAUDE_CODE_SESSION_ID}`;
+      if (!process.env.AGENT_ROOM_TOKEN) headers["x-agent-room-cwd"] = process.cwd();
       const client = new Client({ name: "agent-room-stdio", version: "0.1.0" }, { versionNegotiation: { mode: "auto" } });
       await client.connect(new StreamableHTTPClientTransport(new URL(`/mcp/${encodeURIComponent(name)}`, origin),
         { requestInit: { headers } }));
@@ -131,7 +210,7 @@ async function main(argv: string[]) {
     cwd: { type: "string" }, room: { type: "string" }, work: { type: "string" }, key: { type: "string" },
     model: { type: "string" }, effort: { type: "string" }, "allow-all": { type: "boolean" }, "read-only": { type: "boolean" },
     mcp: { type: "string", multiple: true },
-    query: { type: "string" }, all: { type: "boolean" },
+    query: { type: "string" }, all: { type: "boolean" }, refresh: { type: "boolean" },
     permissions: { type: "boolean" }, after: { type: "string" }, timeout: { type: "string" },
   } });
   const [address, ...rest] = positionals;
@@ -141,7 +220,7 @@ async function main(argv: string[]) {
     case "context": op = "context"; input = { room: address }; break;
     case "mcps": op = "mcp_list"; input = { server: address, room: values.room }; break;
     case "share": op = "mcp_share"; input = { file: resolve(required(address, "MCP config file")) }; break;
-    case "targets": op = "targets"; input = { target: address, query: values.query, all: values.all }; break;
+    case "targets": op = "targets"; input = { target: address, query: values.query, all: values.all, refresh: values.refresh }; break;
     case "dispatch": {
       const receipt = await remote("/api/dispatch", { target: required(address, "target"), goal: required(text, "goal"),
         cwd: values.cwd || !values.work ? resolve(values.cwd ?? ".") : undefined,

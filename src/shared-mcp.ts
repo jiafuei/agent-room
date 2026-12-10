@@ -6,6 +6,7 @@ import type { Database } from "bun:sqlite";
 import { Client, SSEClientTransport, StreamableHTTPClientTransport, type CallToolRequest } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Server } from "@modelcontextprotocol/server";
+import { HttpError } from "./api.ts";
 import { home, origin } from "./config.ts";
 
 type Definition = {
@@ -20,6 +21,8 @@ type Manifest = {
   projects?: Record<string, { mcpServers?: Record<string, Definition> }>;
 };
 type Source = { definition: Definition; directory: string };
+
+type ConnectionEntry = { source: Source; lastUsed: number; promise: Promise<Upstream> };
 
 function defaultFiles() {
   const user = homedir();
@@ -52,61 +55,135 @@ function projectFiles(directory: string) {
     ".opencode/opencode.json", ".opencode/opencode.jsonc"].map(name => join(directory, name)).filter(file => existsSync(file));
 }
 
+function isSelf(name: string, definition: Definition, directory: string) {
+  const command = Array.isArray(definition.command) ? definition.command : [definition.command, ...definition.args ?? []];
+  const tool = command.indexOf("mcp");
+  const url = (definition.url ?? definition.serverUrl)?.split(/[?#]/, 1)[0];
+  return name === "agent_room" || url === `${origin}/mcp` || url?.startsWith(`${origin}/mcp/`) ||
+    (tool > 0 && (resolve(directory, command[tool - 1]!) === process.argv[1] || basename(command[tool - 1]!) === "agent-room"));
+}
+
 // One upstream client belongs to the daemon, never to the frontend that made the call.
 export class SharedMcp {
-  private sources = new Map<string, Source>();
-  private connections = new Map<string, Map<string, Promise<Upstream>>>();
-  constructor(private db: Database) {}
+  private connections = new Map<string, Map<string, ConnectionEntry>>();
+  private roomDirs = new Map<string, string>();
+  private reaper?: Timer;
+  constructor(private db: Database, private isRoomActive: (room: string) => boolean = () => false) {
+    const idleMs = Number(process.env.AGENT_ROOM_MCP_IDLE_MS ?? 30 * 60_000);
+    if (idleMs > 0) {
+      this.reaper = setInterval(() => this.reap(idleMs), Math.min(60_000, Math.max(50, Math.floor(idleMs / 2))));
+      this.reaper.unref?.();
+    }
+  }
 
-  refresh(file?: string) {
-    if (file && !isAbsolute(file)) throw new Error("Specify the absolute path to the MCP config");
-    const files = process.env.AGENT_ROOM_MCP_CONFIG?.split(delimiter).filter(Boolean) ?? [...defaultFiles(), ...projectFiles(process.cwd())];
-    const shared = this.db.query<{ path: string }, []>("SELECT path FROM mcp_sources ORDER BY rowid").all();
+  private configEntries(projectDir?: string) {
+    const baseFiles = process.env.AGENT_ROOM_MCP_CONFIG?.split(delimiter).filter(Boolean) ?? defaultFiles();
+    const projFiles = !process.env.AGENT_ROOM_MCP_CONFIG && projectDir && existsSync(projectDir) ? projectFiles(projectDir) : [];
+    const sharedFiles = this.db.query<{ path: string }, []>("SELECT path FROM mcp_sources ORDER BY rowid").all()
+      .map(s => s.path).filter(path => existsSync(path));
+    return [
+      ...baseFiles.map(path => ({ path, directory: projectDir ?? process.cwd() })),
+      ...projFiles.map(path => ({ path, directory: projectDir! })),
+      ...sharedFiles.map(path => ({ path, directory: dirname(path) })),
+    ];
+  }
+
+  sourcesFor(projectDir?: string): Map<string, Source> {
     const sources = new Map<string, Source>();
-    for (const path of new Set([...files, ...shared.map(s => s.path).filter(path => existsSync(path)), ...(file ? [file] : [])])) {
+    const seen = new Set<string>();
+    for (const { path, directory } of this.configEntries(projectDir)) {
+      if (seen.has(path)) continue;
+      seen.add(path);
       const text = readFileSync(path, "utf8").trim();
       // AGY creates an empty file when it has no configured servers.
-      const manifest: Manifest = text ? Bun.JSONC.parse(text) : {};
+      const manifest: Manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
       const definitions = manifest.mcp?.servers ?? manifest.mcpServers;
-      const local = manifest.projects?.[process.cwd()]?.mcpServers;
-      if (!definitions && !local && path === file) throw new Error(`No mcp.servers or mcpServers in ${path}`);
-      const directory = files.includes(path) ? process.cwd() : dirname(path);
+      const local = projectDir ? manifest.projects?.[projectDir]?.mcpServers : undefined;
       for (const [name, definition] of Object.entries({ ...definitions, ...local })) {
-        const command = Array.isArray(definition.command) ? definition.command : [definition.command, ...definition.args ?? []];
-        const tool = command.indexOf("mcp");
-        const url = (definition.url ?? definition.serverUrl)?.split(/[?#]/, 1)[0];
-        if (name === "agent_room" || url === `${origin}/mcp` || url?.startsWith(`${origin}/mcp/`) ||
-            (tool > 0 && (resolve(directory, command[tool - 1]!) === process.argv[1] || basename(command[tool - 1]!) === "agent-room"))) continue;
+        if (isSelf(name, definition, directory)) continue;
         if (definition.disabled) sources.delete(name);
         else sources.set(name, { definition, directory });
       }
     }
-    for (const [name, rooms] of this.connections) {
-      if (isDeepStrictEqual(this.sources.get(name), sources.get(name))) continue;
-      this.connections.delete(name);
-      for (const connection of rooms.values()) void connection.then(upstream => upstream.client.close(), () => {});
-    }
-    if (file) this.db.prepare("INSERT OR IGNORE INTO mcp_sources(path) VALUES (?)").run(file);
-    this.sources = sources;
-    return [...sources.keys()];
+    return sources;
   }
 
-  get(room: string, name: string) {
-    const source = this.sources.get(name);
-    if (!source) throw new Error(`Unknown shared MCP server: ${name}`);
+  bindRoomDir(room: string, dir?: string) {
+    if (dir && isAbsolute(dir)) this.roomDirs.set(room, dir);
+  }
+
+  refresh(file?: string, projectDir?: string) {
+    if (file) {
+      if (!isAbsolute(file)) throw new HttpError(400, "Specify the absolute path to the MCP config");
+      const text = readFileSync(file, "utf8").trim();
+      const manifest: Manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
+      const definitions = manifest.mcp?.servers ?? manifest.mcpServers;
+      const local = projectDir ? manifest.projects?.[projectDir]?.mcpServers : undefined;
+      if (!definitions && !local) throw new HttpError(400, `No mcp.servers or mcpServers in ${file}`);
+      this.db.prepare("INSERT OR IGNORE INTO mcp_sources(path) VALUES (?)").run(file);
+    }
+    const cache = new Map<string | undefined, Map<string, Source>>();
+    const resolveFor = (dir?: string) => {
+      let map = cache.get(dir);
+      if (!map) cache.set(dir, map = this.sourcesFor(dir));
+      return map;
+    };
+    for (const [name, rooms] of this.connections) {
+      for (const [room, entry] of rooms) {
+        const next = resolveFor(this.roomDirs.get(room)).get(name);
+        if (isDeepStrictEqual(entry.source, next)) continue;
+        rooms.delete(room);
+        void entry.promise.then(upstream => upstream.client.close(), () => {});
+      }
+      if (!rooms.size) this.connections.delete(name);
+    }
+    return [...resolveFor(projectDir).keys()];
+  }
+
+  get(room: string, name: string, projectDir?: string) {
+    if (projectDir) this.bindRoomDir(room, projectDir);
+    const source = this.sourcesFor(this.roomDirs.get(room)).get(name);
+    if (!source) throw new HttpError(404, `Unknown shared MCP server: ${name}`);
     let rooms = this.connections.get(name);
     if (!rooms) this.connections.set(name, rooms = new Map());
-    let connection = rooms.get(room);
-    if (!connection) {
-      connection = this.connect(source);
-      rooms.set(room, connection);
-      const forget = () => { if (rooms.get(room) === connection) rooms.delete(room); };
-      void connection.then(({ client }) => { client.onclose = forget; }, forget);
+    let entry = rooms.get(room);
+    if (entry && !isDeepStrictEqual(entry.source, source)) {
+      rooms.delete(room);
+      void entry.promise.then(upstream => upstream.client.close(), () => {});
+      entry = undefined;
     }
-    return connection;
+    if (entry) {
+      entry.lastUsed = Date.now();
+      return entry.promise;
+    }
+    const created: ConnectionEntry = { source, lastUsed: Date.now(), promise: undefined as unknown as Promise<Upstream> };
+    const touch = () => { created.lastUsed = Date.now(); };
+    created.promise = this.connect(source, touch);
+    rooms.set(room, created);
+    const forget = () => { if (rooms.get(room) === created) rooms.delete(room); };
+    void created.promise.then(({ client }) => { client.onclose = forget; }, forget);
+    return created.promise;
   }
 
-  private async connect({ definition: def, directory }: Source): Promise<Upstream> {
+  private reap(idleMs: number) {
+    const now = Date.now();
+    for (const [name, rooms] of this.connections) {
+      for (const [room, entry] of rooms) {
+        if (now - entry.lastUsed < idleMs || this.isRoomActive(room)) continue;
+        rooms.delete(room);
+        void entry.promise.then(upstream => upstream.client.close(), () => {});
+      }
+      if (!rooms.size) this.connections.delete(name);
+    }
+  }
+
+  stats() {
+    let connections = 0;
+    for (const rooms of this.connections.values()) connections += rooms.size;
+    return { connections, servers: [...this.connections.keys()] };
+  }
+
+  private async connect({ definition: def, directory }: Source, onActivity?: () => void): Promise<Upstream> {
     if (def.authProviderType) throw new Error(`Authentication provider ${def.authProviderType} requires the originating harness`);
     const mode = def.protocol === "2026-07-28" ? { pin: def.protocol } : def.protocol ?? "auto";
     const client = new Client({ name: "agent-room", version: "0.1.0" }, { versionNegotiation: { mode } });
@@ -126,7 +203,7 @@ export class SharedMcp {
     }
     try {
       await client.connect(transport);
-      return new Upstream(client, def);
+      return new Upstream(client, def, onActivity);
     } catch (error) {
       await client.close();
       throw error;
@@ -134,27 +211,32 @@ export class SharedMcp {
   }
 
   async close() {
+    if (this.reaper) clearInterval(this.reaper);
     const connections = [...this.connections.values()].flatMap(rooms => [...rooms.values()]);
-    await Promise.all(connections.map(connection => connection.then(upstream => upstream.client.close(), () => {})));
+    this.connections.clear();
+    await Promise.all(connections.map(entry => entry.promise.then(upstream => upstream.client.close(), () => {})));
   }
 }
 
 export class Upstream {
-  constructor(readonly client: Client, private definition: Definition = {}) {}
+  constructor(readonly client: Client, private definition: Definition = {}, private onActivity?: () => void) {}
 
   private visible(name: string) {
     const { enabledTools, disabledTools } = this.definition;
     return (!enabledTools?.length || enabledTools.includes(name)) && !disabledTools?.includes(name);
   }
   async tools(params?: { cursor?: string }, signal?: AbortSignal) {
+    this.onActivity?.();
     const result = await this.client.listTools(params, { signal, cacheMode: "refresh" });
     return { ...result, tools: result.tools.filter(tool => this.visible(tool.name)) };
   }
   call(params: Pick<CallToolRequest["params"], "name" | "arguments">, signal: AbortSignal) {
+    this.onActivity?.();
     if (!this.visible(params.name)) throw new Error(`Tool ${params.name} is disabled`);
     return this.client.callTool({ name: params.name, arguments: params.arguments }, { signal });
   }
   async catalog(signal: AbortSignal) {
+    this.onActivity?.();
     const c = this.client;
     const [tools, prompts, resources, templates] = await Promise.all([
       this.tools(undefined, signal), c.listPrompts({}, { signal }),
@@ -167,6 +249,7 @@ export class Upstream {
   // Each downstream gets its own protocol handshake, not its own upstream session.
   proxy(name: string) {
     const c = this.client, caps = c.getServerCapabilities()!;
+    const touch = () => this.onActivity?.();
     const server = new Server({ name, version: "0.1.0" }, { instructions: c.getInstructions(), capabilities: {
       ...(caps.tools && { tools: {} }), ...(caps.prompts && { prompts: {} }),
       ...(caps.resources && { resources: {} }), ...(caps.completions && { completions: {} }),
@@ -176,15 +259,15 @@ export class Upstream {
       server.setRequestHandler("tools/call", (req, ctx) => this.call(req.params, ctx.mcpReq.signal));
     }
     if (caps.prompts) {
-      server.setRequestHandler("prompts/list", (req, ctx) => c.listPrompts(req.params, { signal: ctx.mcpReq.signal }));
-      server.setRequestHandler("prompts/get", (req, ctx) => c.getPrompt({ name: req.params.name, arguments: req.params.arguments }, { signal: ctx.mcpReq.signal }));
+      server.setRequestHandler("prompts/list", (req, ctx) => { touch(); return c.listPrompts(req.params, { signal: ctx.mcpReq.signal }); });
+      server.setRequestHandler("prompts/get", (req, ctx) => { touch(); return c.getPrompt({ name: req.params.name, arguments: req.params.arguments }, { signal: ctx.mcpReq.signal }); });
     }
     if (caps.resources) {
-      server.setRequestHandler("resources/list", (req, ctx) => c.listResources(req.params, { signal: ctx.mcpReq.signal }));
-      server.setRequestHandler("resources/templates/list", (req, ctx) => c.listResourceTemplates(req.params, { signal: ctx.mcpReq.signal }));
-      server.setRequestHandler("resources/read", (req, ctx) => c.readResource({ uri: req.params.uri }, { signal: ctx.mcpReq.signal }));
+      server.setRequestHandler("resources/list", (req, ctx) => { touch(); return c.listResources(req.params, { signal: ctx.mcpReq.signal }); });
+      server.setRequestHandler("resources/templates/list", (req, ctx) => { touch(); return c.listResourceTemplates(req.params, { signal: ctx.mcpReq.signal }); });
+      server.setRequestHandler("resources/read", (req, ctx) => { touch(); return c.readResource({ uri: req.params.uri }, { signal: ctx.mcpReq.signal }); });
     }
-    if (caps.completions) server.setRequestHandler("completion/complete", (req, ctx) => c.complete(req.params, { signal: ctx.mcpReq.signal }));
+    if (caps.completions) server.setRequestHandler("completion/complete", (req, ctx) => { touch(); return c.complete(req.params, { signal: ctx.mcpReq.signal }); });
     return server;
   }
 }

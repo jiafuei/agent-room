@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
-import type { Artifact, Attempt, Entry, State } from "./api.ts";
+import { HttpError, type Artifact, type Attempt, type Entry, type State } from "./api.ts";
 
 type StoredEntry = Omit<Entry, "data"> & { data: string };
 
@@ -10,11 +10,13 @@ export const newId = (kind: string) => `${kind}:${randomUUID()}`;
 export class Board {
   db: Database;
   changes = new EventEmitter();
+  private pendingTraces = new Map<string, { kind: "text" | "thought"; text: string; timer: Timer }>();
   constructor(home: string) {
     this.db = new Database(join(home, "room.sqlite"), { create: true });
     this.changes.setMaxListeners(0);
     this.db.exec(`
       PRAGMA journal_mode=WAL;
+      PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS mcp_sources (path TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS conversation_rooms (conversation TEXT PRIMARY KEY, room TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS attempts (
@@ -56,12 +58,12 @@ export class Board {
   attempt(id: string): Attempt {
     const row = this.db.query<Omit<Attempt, "mcps" | "resumable"> & { mcps: string; resumable: number }, [string]>(`SELECT id,work,room,target,goal,cwd,model,effort,permissions,mcps,resumable,
       parent,mailbox,delivery,opencode,session,state FROM attempts WHERE id=?`).get(id);
-    if (!row) throw new Error(`Unknown attempt ${id}`);
+    if (!row) throw new HttpError(404, `Unknown attempt ${id}`);
     return { ...row, mcps: JSON.parse(row.mcps), resumable: !!row.resumable };
   }
   latest(work: string): Attempt {
     const row = this.db.query<Pick<Attempt, "id">, [string]>("SELECT id FROM attempts WHERE work=? ORDER BY rowid DESC LIMIT 1").get(work);
-    if (!row) throw new Error(`Unknown work ${work}`);
+    if (!row) throw new HttpError(404, `Unknown work ${work}`);
     return this.attempt(row.id);
   }
   state(id: string, state: State) {
@@ -99,12 +101,46 @@ export class Board {
     return this.db.query<StoredEntry, [string, number, number]>(`SELECT * FROM entries WHERE ${clause}${quiet} AND cursor>?2 ORDER BY cursor LIMIT ?3`)
       .all(address, after, count).map(row => ({ ...row, data: JSON.parse(row.data) }));
   }
-  trace(attempt: string, kind: string, data: unknown) {
+  private insertTrace(attempt: string, kind: string, data: unknown) {
     this.db.prepare("INSERT INTO traces(attempt,kind,data,time) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'))").run(attempt, kind, JSON.stringify(data));
     this.changes.emit(`trace:${attempt}`);
   }
+  flushTraces(attempt?: string) {
+    if (!attempt) {
+      for (const id of [...this.pendingTraces.keys()]) this.flushTraces(id);
+      return;
+    }
+    const pending = this.pendingTraces.get(attempt);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingTraces.delete(attempt);
+    this.insertTrace(attempt, pending.kind, pending.text);
+  }
+  trace(attempt: string, kind: string, data: unknown) {
+    if ((kind === "text" || kind === "thought") && typeof data === "string") {
+      const existing = this.pendingTraces.get(attempt);
+      if (existing && existing.kind !== kind) this.flushTraces(attempt);
+      const current = this.pendingTraces.get(attempt);
+      if (current) {
+        current.text += data;
+        if (current.text.length >= 4096) this.flushTraces(attempt);
+        return;
+      }
+      const timer = setTimeout(() => this.flushTraces(attempt), 120);
+      timer.unref?.();
+      this.pendingTraces.set(attempt, { kind, text: data, timer });
+      return;
+    }
+    this.flushTraces(attempt);
+    this.insertTrace(attempt, kind, data);
+  }
   traces(attempt: string, after: number) {
+    this.flushTraces(attempt);
     return this.db.query<Pick<StoredEntry, "cursor" | "kind" | "data"> & { time: string | null }, [string, number]>("SELECT cursor,kind,data,time FROM traces WHERE attempt=? AND cursor>? ORDER BY cursor LIMIT 200")
       .all(attempt, after).map(row => ({ ...row, data: JSON.parse(row.data) }));
+  }
+  close() {
+    this.flushTraces();
+    this.db.close();
   }
 }

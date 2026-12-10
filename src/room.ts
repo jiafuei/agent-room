@@ -3,11 +3,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isAbsolute, join } from "node:path";
 import { realpath } from "node:fs/promises";
-import { inputs, finished, type Artifact, type Attempt, type Caller, type Input, type JsonAnswer, type Operation, type Receipt, type State, type Worker, type WorkerHost } from "./api.ts";
-import { home, installed, origin, profiles } from "./config.ts";
+import { HttpError, inputs, finished, type Artifact, type Attempt, type Caller, type Input, type JsonAnswer, type Operation, type Receipt, type State, type Worker, type WorkerHost } from "./api.ts";
+import { home, installed, origin, profiles, profilesMtime } from "./config.ts";
 import { Board, newId } from "./storage.ts";
 import { attach } from "./workspace.ts";
-import { claudeReadTools, describe, startWorker } from "./workers.ts";
+import { claudeReadTools, clearDescribeCache, describe, startWorker } from "./workers.ts";
 import { SharedMcp } from "./shared-mcp.ts";
 
 const exec = promisify(execFile);
@@ -19,14 +19,26 @@ const roomAddress = (id: string) => id.startsWith("room:") ? id : `room:${id}`;
 export class Room {
   board = new Board(home);
   profiles = profiles();
-  shared = new SharedMcp(this.board.db);
+  private profilesMtime = profilesMtime();
+  shared = new SharedMcp(this.board.db, room => [...this.live.keys()].some(id => {
+    try { return this.board.attempt(id).room === room; } catch { return false; }
+  }));
   live = new Map<string, Live>();
   callbacks = new Map<string, string>();
   interactions = new Map<string, Interaction & { question: string }>();
   preparing = new Map<string, Promise<Receipt>>();
   stopped = false;
 
+  private reloadProfiles() {
+    const next = profilesMtime();
+    if (next === this.profilesMtime) return;
+    this.profiles = profiles();
+    this.profilesMtime = next;
+    clearDescribeCache();
+  }
+
   recover() {
+    this.reloadProfiles();
     const db = this.board.db;
     db.prepare(`UPDATE deliveries SET status='mailbox_only' WHERE status IN ('queued','sending')
       AND entry IN (SELECT cursor FROM entries WHERE kind='needs_input')`).run();
@@ -54,7 +66,7 @@ export class Room {
       .filter((id): id is string => id !== undefined)
       .map(roomAddress);
     const [selected] = choices;
-    if (choices.some(room => room !== selected)) throw new Error(`Conflicting rooms: ${choices.join(", ")}`);
+    if (choices.some(room => room !== selected)) throw new HttpError(400, `Conflicting rooms: ${choices.join(", ")}`);
     if (caller.attempt || inherited) return selected;
 
     const conversation = caller.openCodeSession ? `opencode:${caller.openCodeSession}` : caller.conversation;
@@ -77,18 +89,19 @@ export class Room {
   async call(name: Operation, raw: unknown, caller: Caller, signal: AbortSignal) {
     switch (name) {
       case "targets": {
-        const { target, query, full, all } = inputs.targets.parse(raw);
-        if (!target && query) throw new Error("Specify a target to search its model IDs");
+        this.reloadProfiles();
+        const { target, query, full, all, refresh } = inputs.targets.parse(raw);
+        if (!target && query) throw new HttpError(400, "Specify a target to search its model IDs");
         if (!target) {
           const targets = Object.entries(this.profiles).map(([name, p]) => ({ name, installed: installed(p.command) }));
           if (all) return targets;
           return targets.filter(t => t.installed).map(t => t.name);
         }
         const profile = this.profiles[target];
-        if (!profile) throw new Error(`Unknown target ${target}. Use targets to list installed names.`);
+        if (!profile) throw new HttpError(404, `Unknown target ${target}. Use targets to list installed names.`);
         const { command, args } = profile;
         if (!installed(command)) return { name: target, command, installed: false, message: `Launch command not found: ${command}` };
-        const { model, effort } = await describe(profile);
+        const { model, effort } = await describe(profile, refresh);
         const limit = 20;
         if (query) {
           const term = query.toLowerCase();
@@ -105,21 +118,21 @@ export class Room {
       }
       case "context": return { room: this.roomFor(caller, inputs.context.parse(raw).room) };
       case "mcp_share": {
-        if (caller.attempt) throw new Error("Publish workstation configuration from an installation connection");
-        return this.shared.refresh(inputs.mcp_share.parse(raw).file);
+        if (caller.attempt) throw new HttpError(400, "Publish workstation configuration from an installation connection");
+        return this.shared.refresh(inputs.mcp_share.parse(raw).file, caller.cwd);
       }
       case "mcp_list": {
         const { server, room: requested } = inputs.mcp_list.parse(raw);
-        const names = this.shared.refresh();
+        const names = this.shared.refresh(undefined, caller.cwd);
         if (!server) return names;
         const room = this.roomFor(caller, requested);
-        const upstream = await this.shared.get(room, server);
+        const upstream = await this.shared.get(room, server, caller.cwd);
         return { ...await upstream.catalog(signal), room };
       }
       case "mcp_call": {
         const { server, room: requested, ...params } = inputs.mcp_call.parse(raw);
         const room = this.roomFor(caller, requested);
-        const upstream = await this.shared.get(room, server);
+        const upstream = await this.shared.get(room, server, caller.cwd);
         const result = await upstream.call(params, signal);
         // Anonymous clients need a model-visible handle even if the upstream returns only an image.
         if (!requested && !caller.room && !caller.attempt && !caller.openCodeSession && !caller.conversation)
@@ -129,13 +142,13 @@ export class Room {
       case "mcp_read": {
         const { server, uri, room: requested } = inputs.mcp_read.parse(raw);
         const room = this.roomFor(caller, requested);
-        const upstream = await this.shared.get(room, server);
+        const upstream = await this.shared.get(room, server, caller.cwd);
         return { ...await upstream.client.readResource({ uri }, { signal }), room };
       }
       case "mcp_prompt": {
         const { server, room: requested, ...params } = inputs.mcp_prompt.parse(raw);
         const room = this.roomFor(caller, requested);
-        const upstream = await this.shared.get(room, server);
+        const upstream = await this.shared.get(room, server, caller.cwd);
         return { ...await upstream.client.getPrompt(params, { signal }), room };
       }
       case "dispatch": {
@@ -148,28 +161,28 @@ export class Room {
       case "wait": return this.wait(inputs.wait.parse(raw), signal);
       case "post": return this.post(inputs.post.parse(raw), caller);
       case "answer": return this.answer(inputs.answer.parse(raw), caller);
-      case "cancel": return this.cancel(inputs.cancel.parse(raw).attempt);
+      case "cancel": return this.cancel(inputs.cancel.parse(raw).attempt, caller);
       case "resume": {
         const { attempt, text } = inputs.resume.parse(raw);
         const a = this.board.attempt(attempt);
-        if (a.state !== "unknown" || !a.session) throw new Error("Resume needs an interrupted attempt with a saved session ID");
+        if (a.state !== "unknown" || !a.session) throw new HttpError(400, "Resume needs an interrupted attempt with a saved session ID");
         // Claim the attempt so a second resume fails and deliveries wait; a failed reconnect leaves it resumable.
         this.board.state(a.id, "running");
         const live = this.runtime(a.id);
         live.busy = true;
         try { await this.start(a, live); }
-        catch (error) { this.release(a.id); this.board.state(a.id, "unknown"); throw error; }
+        catch (error) { void this.release(a.id); this.board.state(a.id, "unknown"); throw error; }
         finally { live.busy = false; }
         const entry = this.board.append(a, "resumed", text);
         this.enqueue({ ...a, state: "running" }, text);
         return { work: a.work, attempt: a.id, after: entry.cursor };
       }
       case "submit": {
-        if (!caller.attempt) throw new Error("Only a worker's bound room connection can submit its assignment");
+        if (!caller.attempt) throw new HttpError(400, "Only a worker's bound room connection can submit its assignment");
         return this.submit(caller.attempt, inputs.submit.parse(raw));
       }
       case "ask": {
-        if (!caller.attempt) throw new Error("Only a managed worker can ask its requester");
+        if (!caller.attempt) throw new HttpError(400, "Only a managed worker can ask its requester");
         const { question, choices } = inputs.ask.parse(raw);
         return this.ask(caller.attempt, "question", question, { choices }, signal);
       }
@@ -188,6 +201,7 @@ export class Room {
     return promise;
   }
   async create(input: Input<"dispatch">, caller: Caller, who: string, key: string): Promise<Receipt> {
+    this.reloadProfiles();
     const db = this.board.db;
     // Before room-scoped callers, named CLI dispatches were recorded under "local".
     const prior = db.query<{ receipt: string }, [string, string, string | null]>(`SELECT receipt FROM attempts
@@ -196,28 +210,29 @@ export class Room {
     if (prior) return JSON.parse(prior.receipt);
     const target = input.target.replace(/@workstation$/, "");
     const profile = this.profiles[target];
-    if (!profile) throw new Error(`Unknown target ${target}. Use targets to list installed names.`);
-    if (!installed(profile.command)) throw new Error(`Target ${target} needs the missing command ${profile.command}. Use targets to choose an installed target.`);
+    if (!profile) throw new HttpError(404, `Unknown target ${target}. Use targets to list installed names.`);
+    if (!installed(profile.command)) throw new HttpError(400, `Target ${target} needs the missing command ${profile.command}. Use targets to choose an installed target.`);
     const previous = input.work ? this.board.latest(input.work) : undefined;
-    if (previous && input.parent) throw new Error("A handoff keeps its parent; use parent only for new child work");
+    if (previous && input.parent) throw new HttpError(400, "A handoff keeps its parent; use parent only for new child work");
     const requester = caller.attempt ?? (input.parent ? this.board.latest(input.parent) : undefined);
     const parent = previous ? previous.parent : requester?.id ?? null;
     const opencode = previous ? previous.opencode : caller.openCodeSession ?? null;
     const base = previous ?? requester;
     const directory = input.cwd ?? base?.cwd;
-    if (!directory) throw new Error("Specify cwd for the first dispatch");
-    if (!isAbsolute(directory)) throw new Error("cwd must be absolute");
+    if (!directory) throw new HttpError(400, "Specify cwd for the first dispatch");
+    if (!isAbsolute(directory)) throw new HttpError(400, "cwd must be absolute");
     const cwd = await realpath(directory);
     // A worker cannot grant its children more than it was granted.
     const mcps = caller.attempt?.mcps ?? input.mcps ?? base?.mcps ?? [];
-    const shared = this.shared.refresh();
+    const shared = this.shared.refresh(undefined, cwd);
     const missing = mcps.filter(name => !shared.includes(name));
-    if (missing.length) throw new Error(`Unknown shared MCP servers: ${missing.join(", ")}. Shared: ${shared.join(", ") || "none"}`);
+    if (missing.length) throw new HttpError(400, `Unknown shared MCP servers: ${missing.join(", ")}. Shared: ${shared.join(", ") || "none"}`);
     const permissions = caller.attempt?.permissions ?? input.permissions ?? base?.permissions ?? "ask";
     const delivery = input.delivery ?? previous?.delivery ?? "inbox";
     if (delivery === "wake" && !opencode && !(previous ? parent : caller.attempt))
-      throw new Error("Wake delivery requires a managed requester or an OpenCode session. Use inbox delivery from this client.");
+      throw new HttpError(400, "Wake delivery requires a managed requester or an OpenCode session. Use inbox delivery from this client.");
     const room = this.roomFor(caller, input.room, base?.room);
+    this.shared.bindRoomDir(room, cwd);
     const id = newId("attempt");
     const a: Attempt = {
       id, cwd, work: previous?.work ?? newId("work"), room,
@@ -254,8 +269,9 @@ export class Room {
     if (!live.busy) void this.run(a, live, text);
   }
   async start(a: Attempt, live: Live) {
+    this.reloadProfiles();
     const profile = this.profiles[a.target];
-    if (!profile) throw new Error(`Unknown target profile ${a.target}`);
+    if (!profile) throw new HttpError(404, `Unknown target profile ${a.target}`);
     const host: WorkerHost = {
       attempt: a, mcpUrl: `${origin}/mcp`, token: live.token,
       bindSession: id => this.board.db.prepare("UPDATE attempts SET session=? WHERE id=?").run(id, a.id),
@@ -313,15 +329,16 @@ export class Room {
         this.publish(a, "failed", String(error), {}, "failed");
     } finally {
       live.busy = false;
-      if (live.worker?.canDetach || finished(this.board.attempt(a.id).state)) this.release(a.id);
+      if (live.worker?.canDetach || finished(this.board.attempt(a.id).state)) void this.release(a.id);
     }
   }
-  release(id: string) {
+  release(id: string): Promise<void> {
     const live = this.live.get(id);
-    if (!live) return;
+    if (!live) return Promise.resolve();
     this.callbacks.delete(live.token);
     live.controller.abort();
     this.live.delete(id);
+    return live.worker?.close?.() ?? Promise.resolve();
   }
   publish(a: Attempt, kind: string, text: string, data: JsonAnswer, state?: State, artifacts: Artifact[] = [], requester = a) {
     // Permissions belong to the worker but the actionable notice belongs to the top requester's work.
@@ -357,30 +374,42 @@ export class Room {
     db.prepare("UPDATE deliveries SET status='sending' WHERE entry=?").run(cursor);
     const entry = db.query<{ work: string; attempt: string; kind: string; text: string; data: string }, [number]>("SELECT work,attempt,kind,text,data FROM entries WHERE cursor=?").get(cursor)!;
     const text = `[Agent Room · ${entry.work} · ${entry.attempt} · ${entry.kind}]\n${entry.text}\n${entry.data}`;
-    try {
-      const server = process.env.AGENT_ROOM_OPENCODE_SERVER;
-      await exec("opencode", ["api", ...(server ? ["--server", server] : []), "post", `/api/session/${encodeURIComponent(row.destination)}/synthetic`, "--data",
-        JSON.stringify({ id: row.message_id, text, description: `Agent Room: ${entry.kind}`, delivery: "queue" })]);
-      db.prepare("UPDATE deliveries SET status='accepted',error=NULL WHERE entry=?").run(cursor);
-    } catch (error) {
-      db.prepare("UPDATE deliveries SET status='failed',error=? WHERE entry=?").run(String(error), cursor);
+    const backoffs = [500, 1500];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= backoffs.length; attempt++) {
+      if (this.stopped) return;
+      try {
+        const server = process.env.AGENT_ROOM_OPENCODE_SERVER;
+        await exec("opencode", ["api", ...(server ? ["--server", server] : []), "post", `/api/session/${encodeURIComponent(row.destination)}/synthetic`, "--data",
+          JSON.stringify({ id: row.message_id, text, description: `Agent Room: ${entry.kind}`, delivery: "queue" })]);
+        db.prepare("UPDATE deliveries SET status='accepted',error=NULL WHERE entry=?").run(cursor);
+        return;
+      } catch (error) {
+        lastError = error;
+        const delay = backoffs[attempt];
+        if (delay === undefined || this.stopped) break;
+        await Bun.sleep(delay);
+      }
     }
+    if (!this.stopped) db.prepare("UPDATE deliveries SET status='failed',error=? WHERE entry=?").run(String(lastError), cursor);
   }
   async submit(a: Attempt, input: Input<"submit">) {
     if (this.board.attempt(a.id).state === "submitted") return this.board.submission(a.id);
     const artifacts = await attach(home, a.cwd, input.files);
     const state = this.board.attempt(a.id).state;
     if (state === "submitted") return this.board.submission(a.id);
-    if (finished(state)) throw new Error(`Attempt is ${state}`);
+    if (finished(state)) throw new HttpError(400, `Attempt is ${state}`);
     return this.publish(a, "submitted", input.text, { artifacts }, "submitted", artifacts);
   }
   async post(input: Input<"post">, caller: Caller) {
-    if (input.files.length && !caller.attempt) throw new Error("File attachments require a worker workspace");
+    if (input.files.length && !caller.attempt) throw new HttpError(400, "File attachments require a worker workspace");
     const artifacts = caller.attempt ? await attach(home, caller.attempt.cwd, input.files) : [];
     const target = input.to.startsWith("attempt:") ? this.board.attempt(input.to) : undefined;
+    if (caller.attempt && target && target.room !== caller.attempt.room)
+      throw new HttpError(403, "Workers cannot post to attempts in another room");
     const a = target ?? caller.attempt;
     const reopen = target?.state === "submitted" && target.resumable;
-    if (target && finished(target.state) && !reopen) throw new Error("Start a new attempt for completed work");
+    if (target && finished(target.state) && !reopen) throw new HttpError(400, "Start a new attempt for completed work");
     const room = input.to.startsWith("room:") ? input.to : a?.room ?? this.roomFor(caller);
     const entry = this.board.transaction(() => {
       this.board.recordArtifacts(artifacts);
@@ -435,26 +464,42 @@ export class Room {
   }
   answer(input: Input<"answer">, caller: Caller) {
     const pending = this.interactions.get(input.interaction);
-    if (!pending) throw new Error("Interaction is already resolved or its worker disconnected");
+    if (!pending) throw new HttpError(400, "Interaction is already resolved or its worker disconnected");
     const a = this.board.attempt(pending.attempt);
-    if (caller.attempt && a.parent !== caller.attempt.id) throw new Error("This question is addressed to a different requester");
-    if (input.answer === undefined) throw new Error("Supply the answer to this interaction");
+    if (caller.attempt) {
+      if (pending.kind === "permission") throw new HttpError(403, "Permission requests must be answered by the human requester");
+      if (a.parent !== caller.attempt.id) throw new HttpError(403, "This question is addressed to a different requester");
+    }
+    if (input.answer === undefined) throw new HttpError(400, "Supply the answer to this interaction");
     const answer = typeof input.answer === "object" && input.answer !== null && !Array.isArray(input.answer)
       ? input.answer as JsonAnswer : { value: input.answer };
     if (pending.kind === "permission") {
       const options = pending.details.options as Array<{ optionId: string }>;
-      if (!options.some(o => o.optionId === answer.option)) throw new Error("Choose one of the listed option IDs");
+      if (!options.some(o => o.optionId === answer.option)) throw new HttpError(400, "Choose one of the listed option IDs");
     }
     this.interactions.delete(input.interaction);
     pending.resolve(answer);
     this.board.trace(a.id, "answered", { interaction: input.interaction, answer, kind: pending.kind });
     return this.board.append(a, "answered", "Interaction answered", { interaction: input.interaction, answer, kind: pending.kind });
   }
-  cancel(id: string) {
+  private isDescendant(attempt: Attempt, ancestorId: string): boolean {
+    let cur: Attempt | undefined = attempt;
+    const seen = new Set<string>();
+    while (cur?.parent && !seen.has(cur.id)) {
+      if (cur.parent === ancestorId) return true;
+      seen.add(cur.id);
+      try { cur = this.board.attempt(cur.parent); }
+      catch { return false; }
+    }
+    return false;
+  }
+  cancel(id: string, caller: Caller = {}) {
     const a = this.board.attempt(id);
+    if (caller.attempt && a.id !== caller.attempt.id && !this.isDescendant(a, caller.attempt.id))
+      throw new HttpError(403, "Workers can only cancel their own attempt or delegated child attempts");
     if (finished(a.state)) return { attempt: id, state: a.state };
     this.publish(a, "cancelled", "Cancelled by requester", {}, "cancelled");
-    this.release(id);
+    void this.release(id);
     return { attempt: id, state: "cancelled" };
   }
   async read({ address, after, permissions }: Input<"read">, caller: Caller) {
@@ -465,7 +510,7 @@ export class Room {
     address ??= caller.attempt!.id;
     if (address.startsWith("artifact:")) {
       const row = db.query<Artifact, [string]>("SELECT * FROM artifacts WHERE id=?").get(address);
-      if (!row) throw new Error(`Unknown artifact ${address}`);
+      if (!row) throw new HttpError(404, `Unknown artifact ${address}`);
       return { ...row, download: `/artifacts/${address}`, path: join(home, "blobs", String(row.digest)) };
     }
     const column = address.startsWith("work:") ? "work" : address.startsWith("attempt:") ? "attempt"
@@ -479,7 +524,7 @@ export class Room {
     } else result.address = address;
     return result;
   }
-  async wait({ work, after, timeout_ms }: Input<"wait">, signal: AbortSignal) {
+  async wait({ work, after, timeout_ms }: Input<"wait">, signal: AbortSignal): Promise<Record<string, unknown>> {
     let cursor = after;
     const read = () => {
       const a = this.board.latest(work);
@@ -495,7 +540,7 @@ export class Room {
     const current = read();
     if (current) return current;
     signal.throwIfAborted();
-    const changed = Promise.withResolvers<unknown>();
+    const changed = Promise.withResolvers<Record<string, unknown>>();
     const update = () => { const value = read(); if (value) changed.resolve(value); };
     const abort = () => changed.reject(new Error("Wait disconnected"));
     const timer = setTimeout(() => changed.resolve({ work, after: cursor, state: this.board.latest(work).state, timeout: true }), timeout_ms);
@@ -508,8 +553,9 @@ export class Room {
       signal.removeEventListener("abort", abort);
     }
   }
-  close() {
+  async close() {
     this.stopped = true;
-    for (const id of this.live.keys()) this.release(id);
+    const closing = [...this.live.keys()].map(id => this.release(id));
+    await Promise.allSettled(closing);
   }
 }

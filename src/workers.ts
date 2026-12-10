@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { Writable, Readable } from "node:stream";
@@ -11,9 +11,27 @@ import type { Profile } from "./config.ts";
 export const claudeReadTools = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
 
 type Choices = { values: string[]; default?: string; hint?: string };
+const DESCRIBE_TTL_MS = 10 * 60_000;
+const describeCache = new Map<string, { expires: number; promise: Promise<{ model?: Choices; effort?: Choices }> }>();
 
-// Starts a throwaway session to read the harness's model and effort choices.
-export async function describe(profile: Profile): Promise<{ model?: Choices; effort?: Choices }> {
+export function clearDescribeCache() {
+  describeCache.clear();
+}
+
+async function terminate(child: ChildProcess, graceMs = 2000): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const closed = once(child, "close");
+  try { child.kill("SIGTERM"); } catch { return; }
+  const kill = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  }, graceMs);
+  kill.unref?.();
+  try { await closed; } finally { clearTimeout(kill); }
+}
+
+async function fetchDescribe(profile: Profile): Promise<{ model?: Choices; effort?: Choices }> {
   if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
   const child = spawn(profile.command, profile.args, { cwd: tmpdir(), env: { ...process.env, ...profile.env },
@@ -31,8 +49,22 @@ export async function describe(profile: Profile): Promise<{ model?: Choices; eff
     return { model: values("model"), effort: values("thought_level") };
   } finally {
     connection.close();
-    child.kill();
+    await terminate(child);
   }
+}
+
+// Starts a throwaway session to read the harness's model and effort choices, cached per profile.
+export function describe(profile: Profile, refresh = false): Promise<{ model?: Choices; effort?: Choices }> {
+  if (profile.driver === "claude") return fetchDescribe(profile);
+  const key = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env]);
+  const cached = !refresh ? describeCache.get(key) : undefined;
+  if (cached && cached.expires > Date.now()) return cached.promise;
+  const promise = fetchDescribe(profile).catch(error => {
+    if (describeCache.get(key)?.promise === promise) describeCache.delete(key);
+    throw error;
+  });
+  describeCache.set(key, { expires: Date.now() + DESCRIBE_TTL_MS, promise });
+  return promise;
 }
 
 function mcpEndpoints(host: WorkerHost) {
@@ -51,6 +83,7 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
   child.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
   await once(child, "spawn");
   let text = "";
+  const lastTool = new Map<string, string>();
   const app = new ClientApp({ name: "agent-room" });
   app.onNotification("session/update", ({ params: { update } }) => {
     if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
@@ -61,7 +94,11 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
     } else if (update.sessionUpdate === "plan") {
       host.trace("plan", update.entries);
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      host.trace("tool", { id: update.toolCallId, name: update.name, kind: update.kind, title: update.title, status: update.status });
+      const payload = { id: update.toolCallId, name: update.name, kind: update.kind, title: update.title, status: update.status };
+      const sig = JSON.stringify(payload);
+      if (update.toolCallId && lastTool.get(update.toolCallId) === sig) return;
+      if (update.toolCallId) lastTool.set(update.toolCallId, sig);
+      host.trace("tool", payload);
     }
   });
   app.onRequest("session/request_permission", async ({ params, signal: requestSignal }) => {
@@ -86,9 +123,9 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
   function close() {
     connection.close();
     child.stdin.end();
-    child.kill();
+    return terminate(child);
   }
-  signal.addEventListener("abort", close, { once: true });
+  signal.addEventListener("abort", () => void close(), { once: true });
   try {
     signal.throwIfAborted();
     const agent = connection.agent;
@@ -118,6 +155,7 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
     host.settings(current("model"), current("thought_level"));
     return {
       canDetach: !!info.agentCapabilities?.sessionCapabilities?.resume,
+      close,
       async turn(prompt) {
         text = "";
         const { stopReason } = await agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
@@ -125,9 +163,27 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
       },
     };
   } catch (error) {
-    close();
+    await close();
     throw new Error([String(error), stderr.trim()].filter(Boolean).join("\n"));
   }
+}
+
+function claudeToolTitle(name: string, input?: Record<string, unknown>) {
+  let label = name;
+  if (name.startsWith("mcp__")) {
+    const [, server, ...rest] = name.split("__");
+    label = rest.length ? `${server} ${rest.join("__")}` : name;
+  } else if (input) {
+    const arg = typeof input.file_path === "string" ? input.file_path
+      : typeof input.path === "string" ? input.path
+      : typeof input.command === "string" ? input.command.split("\n")[0]!
+      : typeof input.pattern === "string" ? input.pattern
+      : typeof input.url === "string" ? input.url
+      : typeof input.query === "string" ? input.query
+      : "";
+    if (arg) label = name === "Bash" ? `${name}: ${arg}` : `${name} ${arg}`;
+  }
+  return label.length > 100 ? `${label.slice(0, 99)}…` : label;
 }
 
 function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv, signal: AbortSignal): Worker {
@@ -136,13 +192,14 @@ function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv
   const mcp = JSON.stringify({ mcpServers: Object.fromEntries(mcpEndpoints(host).map(({ name, url }) => [
     name, { type: "http", url, headers: { Authorization: "Bearer ${AGENT_ROOM_TOKEN}" } },
   ])) });
-  function close() { child?.kill("SIGTERM"); }
-  signal.addEventListener("abort", close, { once: true });
+  function close() { return child ? terminate(child) : Promise.resolve(); }
+  signal.addEventListener("abort", () => void close(), { once: true });
   return {
     canDetach: true,
+    close,
     async turn(prompt) {
       signal.throwIfAborted();
-      const args = [...profile.args, "-p", "--verbose", "--output-format", "stream-json",
+      const args = [...profile.args, "-p", "--verbose", "--output-format", "stream-json", "--include-partial-messages",
         "--strict-mcp-config", "--mcp-config", mcp,
         "--permission-prompt-tool", "mcp__agent_room__permission_prompt"];
       if (host.attempt.model) args.push("--model", host.attempt.model);
@@ -154,28 +211,63 @@ function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv
       child = run;
       let stderr = "", text = "", stopReason = "", failure = "";
       let limited = false;
+      let msgText = "", streamedText = false, streamedThought = false;
+      const seenTools = new Set<string>();
       run.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
       const exit = once(run, "close");
       // Start the reader before sending input; either the spawn or the reader can fail.
       const read = async () => {
         for await (const line of createInterface({ input: run.stdout })) {
           if (!line.trim()) continue;
-          const event = JSON.parse(line);
+          let event: any;
+          try { event = JSON.parse(line); }
+          catch { stderr = (stderr + `[non-json stdout] ${line}\n`).slice(-4000); continue; }
           if (event.session_id && event.session_id !== session) {
             session = event.session_id;
             host.bindSession(event.session_id);
           }
           if (event.type === "system" && event.subtype === "init") host.settings(event.model, null);
+          if (event.type === "stream_event" && event.event) {
+            const ev = event.event;
+            if (ev.type === "message_start") {
+              msgText = "";
+              streamedText = false;
+              streamedThought = false;
+            } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+              const block = ev.content_block;
+              if (block.id && !seenTools.has(block.id)) {
+                seenTools.add(block.id);
+                host.trace("tool", { id: block.id, name: block.name, title: claudeToolTitle(block.name), status: "in_progress" });
+              }
+            } else if (ev.type === "content_block_delta") {
+              if (ev.delta?.type === "text_delta" && ev.delta.text) {
+                streamedText = true;
+                msgText += ev.delta.text;
+                text = msgText;
+                host.trace("text", ev.delta.text);
+              } else if (ev.delta?.type === "thinking_delta" && ev.delta.thinking) {
+                streamedThought = true;
+                host.trace("thought", ev.delta.thinking);
+              }
+            }
+          }
           if (event.type === "assistant") {
             const parts = event.message.content;
             const message = parts.filter((p: { type: string }) => p.type === "text").map((p: { text: string }) => p.text).join("");
             if (message) {
               text = message;
-              host.trace("text", message);
+              if (!streamedText) host.trace("text", message);
             }
             for (const part of parts) {
-              if (part.type === "thinking") host.trace("thought", part.thinking);
-              if (part.type === "tool_use") host.trace("tool", { id: part.id, name: part.name, title: part.name });
+              if (part.type === "thinking" && !streamedThought) host.trace("thought", part.thinking);
+              if (part.type === "tool_use")
+                host.trace("tool", { id: part.id, name: part.name, title: claudeToolTitle(part.name, part.input), status: "in_progress" });
+            }
+          }
+          if (event.type === "user" && Array.isArray(event.message?.content)) {
+            for (const part of event.message.content) {
+              if (part.type === "tool_result" && part.tool_use_id)
+                host.trace("tool", { id: part.tool_use_id, status: part.is_error ? "failed" : "completed" });
             }
           }
           if (event.type === "result") {

@@ -7,27 +7,26 @@ Ask one coding agent to work with another. For example, OpenCode can ask Antigra
 - [Bun](https://bun.com/) 1.4.4 or later. There is no build step.
 - At least one coding agent installed and signed in: OpenCode, AGY, or Claude Code.
 
-## 1. Install and start the daemon
+## 1. Install dependencies
 
-From your local Agent Room checkout directory, install dependencies and start the daemon in **Terminal 1**:
+From your local Agent Room checkout directory, install dependencies:
 
 ```sh
 bun install --frozen-lockfile
-./src/cli.ts serve
 ```
 
-Leave that terminal running.
+CLI and MCP commands auto-start the background daemon automatically on first use. Use `./src/cli.ts status`, `stop`, `restart`, and `logs` to manage it, or `./src/cli.ts serve` to run it in the foreground.
 
 ## 2. Get your first reply
 
-Open **Terminal 2** in the same Agent Room directory:
+From the Agent Room directory, open the board:
 
 ```sh
 pwd
 ./src/cli.ts board
 ```
 
-1. Open the private URL printed by `board` and choose **Dispatch** (or press <kbd>N</kbd>).
+1. In the board (pass `--print` to only print `http://127.0.0.1:47198/` without opening a browser), choose **Dispatch** (or press <kbd>N</kbd>).
 2. Pick an agent you're signed in to. For the project path, paste the directory printed by `pwd`. The agent works directly in that directory. Leave **Model** and **Effort** empty to use the agent's defaults.
 3. Enter **“How do I run the tests in this repository?”** and click **Dispatch**. Answer any permission request on the board, or choose **Read-only** or **Approve all** under **Permissions** before dispatching. The agent's reply streams into the task's timeline as it works.
 
@@ -85,7 +84,7 @@ Room shares its entire MCP catalog with connected chats. Workers get a shared se
 ./src/cli.ts mcps <server-name>
 ```
 
-Room reads the user MCP configurations for OpenCode, AGY, Claude Code, Claude Desktop, and Cursor, plus project configurations in the directory where you started `serve`. To include another project's config, run `./src/cli.ts share /path/to/.mcp.json` once. Room remembers the path and rereads it when you list servers or launch a worker. It connects to each upstream on first use.
+Room reads the user MCP configurations for OpenCode, AGY, Claude Code, Claude Desktop, and Cursor, plus project configurations in the caller's or dispatch's project directory. To include another config file globally, run `./src/cli.ts share /path/to/.mcp.json` once. Room remembers the path and rereads it when you list servers or launch a worker. It connects to each upstream on first use and closes idle connections after 30 minutes (`AGENT_ROOM_MCP_IDLE_MS`).
 
 Every room sees the same server names, but **each room has its own live MCP connections**. In OpenCode, ask **“Use Room's browser to fill in the draft. Then ask AGY to read it back without reloading the page.”** OpenCode's first `mcp_call` opens a connection for that chat's room. AGY shares it when the dispatch includes that server in `mcps`. Starting the same task in an unrelated chat opens a separate connection. Managed workers get the original MCP tool names; existing chats can use `mcp_list` and `mcp_call`.
 
@@ -158,7 +157,7 @@ Direct HTTP clients authenticate with `Authorization: Bearer <token>` using the 
 - **Shared MCP configuration:** Add a `mcpServers` map to `mcp.json` in the data directory, or use an existing OpenCode `mcp.servers` config (JSON or JSONC). Room supports stdio commands, Streamable HTTP URLs, and explicit `type: "sse"` endpoints. `{env:NAME}` and `${NAME}` refer to variables set on `serve`. To replace automatic discovery with specific files, set `AGENT_ROOM_MCP_CONFIG` to their colon-separated paths on Linux or macOS. Files added with `share` still apply. If two files use the same server name, the later entry wins: user configs first (Cursor, Claude Desktop, Claude Code, AGY, OpenCode, then Room), then project configs, then files added with `share`. Use distinct server names for separate accounts.
 - **Native MCP client access:** Use `./src/cli.ts mcp <server-name> --room <id>` for stdio, or `/mcp/<server-name>?room=<id>` for HTTP. An attempt token already selects the worker's room. An HTTP integration can instead send `X-Agent-Room` (a room ID) or `X-Agent-Room-Conversation` (a stable, app-prefixed ID unique to the chat).
 - **OpenCode server selection:** Set `AGENT_ROOM_OPENCODE_SERVER` on `serve` to target a specific local OpenCode server for `wake` delivery.
-- **Custom targets and defaults:** Add entries to `profiles.json` in the data directory and restart `serve`. An entry with a built-in name changes only the fields it sets:
+- **Custom targets and defaults:** Add entries to `profiles.json` in the data directory; Room detects file changes and reloads profiles automatically without restarting `serve`. An entry with a built-in name changes only the fields it sets:
   ```json
   {
     "opencode": { "model": "openai/gpt-6.2-sol", "effort": "high" },

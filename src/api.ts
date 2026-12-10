@@ -4,12 +4,17 @@ import { z } from "zod";
 const id = z.string().min(1);
 const room = id.optional().describe("Room ID. Reuse the returned ID when your client has no chat identity.");
 const attachments = z.array(z.string()).default([]).describe("Files relative to the worker workspace to attach by value.");
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 export const inputs = {
   targets: z.object({
     all: z.boolean().optional().describe("List all configured targets with installation status."),
     target: id.optional().describe("Target profile to inspect."),
     query: id.optional().describe("Case-insensitive substring of a model ID. Requires target."),
     full: z.boolean().optional().describe("Return the complete model list instead of a summary."),
+    refresh: z.boolean().optional().describe("Bypass cached target model/effort discovery."),
   }),
   context: z.object({ room }),
   mcp_list: z.object({ server: id.optional(), room }),
@@ -84,6 +89,7 @@ export interface Caller {
   openCodeSession?: string;
   conversation?: string;
   room?: string;
+  cwd?: string;
 }
 export interface Entry {
   cursor: number; work: string; attempt: string; room: string; recipient: string;
@@ -104,4 +110,5 @@ export interface WorkerHost {
 export interface Worker {
   canDetach: boolean;
   turn(text: string): Promise<{ text: string; stopReason: string }>;
+  close?(): Promise<void>;
 }

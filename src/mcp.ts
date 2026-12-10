@@ -7,7 +7,7 @@ export type Endpoint = (op: Operation | "interaction" | "permission_prompt", arg
 const content = (value: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(value) }] });
 
 // A managed worker is bound to its room and receives its MCP servers natively.
-const workerTools: Operation[] = ["targets", "dispatch", "read", "wait", "post", "submit", "ask", "answer", "cancel"];
+export const workerTools: Operation[] = ["targets", "dispatch", "read", "wait", "post", "submit", "ask", "answer", "cancel"];
 
 export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "acp" | "claude") {
   const server = new McpServer({ name: "agent-room", version: "0.1.0" }, { instructions: worker

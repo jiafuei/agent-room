@@ -58,6 +58,30 @@ rl.on("line", async line => {
         } } });
         send({ id, result: { stopReason: "max_tokens" } });
         return;
+      } else if (prompt.startsWith("Probe isolation:")) {
+        const otherAttempt = prompt.split("\n")[0]!.slice("Probe isolation:".length).trim();
+        const origin = new URL(room.url).origin;
+        const auth = room.headers[0]!.value;
+        const postStatus = async (path: string, body: object) => (await fetch(`${origin}${path}`, {
+          method: "POST",
+          headers: { Authorization: auth, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+          body: JSON.stringify(body),
+        })).status;
+        if (await postStatus("/mcp/notebook", { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) !== 403)
+          throw new Error("Expected 403 for ungranted /mcp/notebook");
+        if (await postStatus("/api/mcp_list", {}) !== 403) throw new Error("Expected 403 for /api/mcp_list");
+        if (await postStatus("/api/resume", { attempt: otherAttempt, text: "hi" }) !== 403) throw new Error("Expected 403 for /api/resume");
+        if (await postStatus("/api/cancel", { attempt: otherAttempt }) !== 403) throw new Error("Expected 403 for cross-session cancel");
+        if (await postStatus("/api/post", { to: otherAttempt, text: "hi" }) !== 403) throw new Error("Expected 403 for cross-room post");
+        const child = await tool("dispatch", { target: "fixture", goal: "Obtain permission", timeout_ms: 0 });
+        const q = await tool("wait", { work: child.work, after: child.after });
+        if (q.entry.kind !== "needs_input" || q.entry.data.kind !== "permission")
+          throw new Error(`Expected permission prompt from child: ${JSON.stringify(q)}`);
+        if (await postStatus("/api/answer", { interaction: q.entry.data.interaction, answer: { option: "once" } }) !== 403)
+          throw new Error("Expected 403 when worker tries to approve child permission");
+        const cancelled = await tool("cancel", { attempt: child.attempt });
+        if (cancelled.state !== "cancelled") throw new Error(`Expected cancelled child: ${JSON.stringify(cancelled)}`);
+        await tool("submit", { text: "isolation-ok" });
       } else if (prompt.startsWith("[Agent Room") && prompt.includes(" · turn_ended]")) {
         await tool("ask", { question: "Who should take over?" });
       } else if (prompt.startsWith("Hand off the report\n")) {

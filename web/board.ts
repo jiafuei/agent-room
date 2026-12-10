@@ -25,6 +25,8 @@ if (location.hash.length > 1) {
   sessionStorage.setItem("room", location.hash.slice(1));
   history.replaceState(null, "", location.pathname);
 }
+const metaToken = document.querySelector('meta[name="room-token"]')?.getAttribute("content");
+if (metaToken) sessionStorage.setItem("room", metaToken);
 const token = sessionStorage.getItem("room");
 
 // --- State glyphs ------------------------------------------------------------------------

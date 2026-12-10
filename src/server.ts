@@ -1,11 +1,17 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createMcpHandler } from "@modelcontextprotocol/server";
-import { inputs, type Caller, type Operation, type JsonAnswer } from "./api.ts";
-import { home, origin, port, tokenPath } from "./config.ts";
-import { makeMcp, type Endpoint } from "./mcp.ts";
+import { HttpError, inputs, type Caller, type Operation, type JsonAnswer } from "./api.ts";
+import { boardTokenPath, home, lockPath, logPath, origin, pidPath, port, tokenPath } from "./config.ts";
+import { makeMcp, workerTools, type Endpoint } from "./mcp.ts";
 import { Room } from "./room.ts";
+
+export interface DaemonHealth {
+  ok: true; pid: number; port: number; home: string; startedAt: string; activeWorkers: number; sharedMcps: number;
+}
 
 export function clientToken() {
   if (process.env.AGENT_ROOM_TOKEN) return process.env.AGENT_ROOM_TOKEN;
@@ -15,37 +21,187 @@ export function clientToken() {
     throw error;
   }
 }
-export async function remote(path: string, body?: unknown, options: { session?: string; room?: string; signal?: AbortSignal } = {}) {
-  const headers: Record<string,string> = { "Content-Type": "application/json", Authorization: `Bearer ${clientToken()}` };
-  if (options.session) headers["x-opencode-session"] = options.session;
-  if (process.env.CLAUDE_CODE_SESSION_ID) headers["x-agent-room-conversation"] = `claude:${process.env.CLAUDE_CODE_SESSION_ID}`;
-  if (options.room) headers["x-agent-room"] = options.room;
-  const response = await fetch(origin + path, { method: body === undefined ? "GET" : "POST", headers, timeout: false,
-    body: body === undefined ? undefined : JSON.stringify(body), signal: options.signal }).catch(error => {
-      if (error.code === "ECONNREFUSED") throw new Error(`No Agent Room at ${origin}. Start agent-room serve.`);
-      throw error;
+
+export async function daemonHealth(): Promise<DaemonHealth | null> {
+  try {
+    const res = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(500) });
+    if (!res.ok) return null;
+    return await res.json() as DaemonHealth;
+  } catch {
+    return null;
+  }
+}
+
+function logTail(maxBytes = 1200) {
+  try {
+    const text = readFileSync(logPath, "utf8").trim();
+    return text.length > maxBytes ? text.slice(-maxBytes) : text;
+  } catch {
+    return "";
+  }
+}
+
+function acquireLock() {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { return openSync(lockPath, "wx", 0o600); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > 15_000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {}
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function ensureDaemon(): Promise<void> {
+  if (await daemonHealth()) return;
+  if (process.env.AGENT_ROOM_NO_AUTOSTART === "1")
+    throw new Error(`No Agent Room at ${origin}. Start agent-room serve.`);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const lockFd = acquireLock();
+  if (lockFd === null) {
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await daemonHealth()) return;
+      await Bun.sleep(50);
+    }
+    throw new Error(`Timed out waiting for Agent Room daemon at ${origin}. See ${logPath}`);
+  }
+  try {
+    if (await daemonHealth()) return;
+    const logFd = openSync(logPath, "a", 0o600);
+    const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url));
+    const env = { ...process.env };
+    delete env.AGENT_ROOM_TOKEN;
+    const child = spawn(process.execPath, [cliPath, "serve"], {
+      detached: true,
+      stdio: ["ignore", "ignore", logFd],
+      env,
     });
+    closeSync(logFd);
+    child.unref();
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await daemonHealth()) return;
+      if (child.exitCode !== null) {
+        const tail = logTail();
+        throw new Error(`Agent Room daemon exited (${child.exitCode}).${tail ? `\n${tail}` : ` See ${logPath}`}`);
+      }
+      await Bun.sleep(50);
+    }
+    throw new Error(`Agent Room daemon did not become ready at ${origin}. See ${logPath}`);
+  } finally {
+    closeSync(lockFd);
+    try { unlinkSync(lockPath); } catch {}
+  }
+}
+
+export async function stopDaemon(): Promise<{ stopped: boolean; pid?: number }> {
+  const health = await daemonHealth();
+  if (health) {
+    try {
+      const token = readFileSync(tokenPath, "utf8").trim();
+      await fetch(`${origin}/admin/shutdown`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(2000),
+      });
+    } catch {}
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (!await daemonHealth()) return { stopped: true, pid: health.pid };
+      await Bun.sleep(50);
+    }
+    try { process.kill(health.pid, "SIGTERM"); } catch {}
+    const killDeadline = Date.now() + 2000;
+    while (Date.now() < killDeadline) {
+      if (!await daemonHealth()) return { stopped: true, pid: health.pid };
+      await Bun.sleep(50);
+    }
+    return { stopped: false, pid: health.pid };
+  }
+  if (existsSync(pidPath)) {
+    try {
+      const { pid } = JSON.parse(readFileSync(pidPath, "utf8")) as { pid?: number };
+      if (pid) {
+        try {
+          process.kill(pid, 0);
+          process.kill(pid, "SIGTERM");
+          try { unlinkSync(pidPath); } catch {}
+          return { stopped: true, pid };
+        } catch {}
+      }
+    } catch {}
+    try { unlinkSync(pidPath); } catch {}
+  }
+  return { stopped: false };
+}
+
+export async function remote(path: string, body?: unknown, options: { session?: string; room?: string; cwd?: string; signal?: AbortSignal } = {}) {
+  const send = async (token: string) => {
+    const headers: Record<string, string> = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+    if (options.session) headers["x-opencode-session"] = options.session;
+    if (process.env.CLAUDE_CODE_SESSION_ID) headers["x-agent-room-conversation"] = `claude:${process.env.CLAUDE_CODE_SESSION_ID}`;
+    if (options.room) headers["x-agent-room"] = options.room;
+    if (!process.env.AGENT_ROOM_TOKEN) headers["x-agent-room-cwd"] = options.cwd ?? process.cwd();
+    return fetch(origin + path, { method: body === undefined ? "GET" : "POST", headers, timeout: false,
+      body: body === undefined ? undefined : JSON.stringify(body), signal: options.signal });
+  };
+  let response: Response;
+  try {
+    let token: string;
+    try { token = clientToken(); }
+    catch {
+      if (process.env.AGENT_ROOM_TOKEN) throw new Error("Missing AGENT_ROOM_TOKEN");
+      await ensureDaemon();
+      token = clientToken();
+    }
+    try {
+      response = await send(token);
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ECONNREFUSED" || process.env.AGENT_ROOM_TOKEN) throw error;
+      await ensureDaemon();
+      response = await send(clientToken());
+    }
+  } catch (error) {
+    if ((error as { code?: string }).code === "ECONNREFUSED") throw new Error(`No Agent Room at ${origin}. Start agent-room serve.`);
+    throw error;
+  }
   const value = await response.json();
   if (!response.ok) throw new Error(value.error);
   return value;
 }
-export async function serve() {
-  mkdirSync(home, { recursive: true, mode: 0o700 });
-  let owner: string;
+
+function readOrCreateSecret(path: string) {
   try {
-    owner = randomBytes(32).toString("hex");
-    writeFileSync(tokenPath, owner, { flag: "wx", mode: 0o600 });
+    const value = randomBytes(32).toString("hex");
+    writeFileSync(path, value, { flag: "wx", mode: 0o600 });
+    return value;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    owner = readFileSync(tokenPath, "utf8").trim();
+    return readFileSync(path, "utf8").trim();
   }
+}
+
+export async function serve() {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const owner = readOrCreateSecret(tokenPath);
+  const boardToken = readOrCreateSecret(boardTokenPath);
+  const startedAt = new Date().toISOString();
   const room = new Room();
-  const boardToken = randomBytes(32).toString("hex");
+  const boardHtml = (await Bun.file(new URL("../web/board.html", import.meta.url)).text())
+    .replace('<meta charset="utf-8" />', `<meta charset="utf-8" />\n  <meta name="room-token" content="${boardToken}" />`);
   const boardScript = new Bun.Transpiler({ loader: "ts", target: "browser" })
     .transformSync(await Bun.file(new URL("../web/board.ts", import.meta.url)).text());
   function requestCaller(req: Request, caller: Caller): Caller {
     return { ...caller, room: req.headers.get("x-agent-room") ?? new URL(req.url).searchParams.get("room") ?? undefined,
-      conversation: req.headers.get("x-agent-room-conversation") ?? undefined };
+      conversation: req.headers.get("x-agent-room-conversation") ?? undefined,
+      cwd: req.headers.get("x-agent-room-cwd") ?? undefined };
   }
   function endpoint(caller: Caller): Endpoint {
     return async (op, args, { session, signal }) => {
@@ -53,11 +209,11 @@ export async function serve() {
       if (op === "interaction") {
         const id = (args as { interaction: string }).interaction;
         const interaction = room.interactions.get(id);
-        if (!interaction) throw new Error("Interaction is already resolved or disconnected");
+        if (!interaction) throw new HttpError(400, "Interaction is already resolved or disconnected");
         return { kind: interaction.kind, details: interaction.details, question: interaction.question };
       }
       if (op === "permission_prompt") {
-        if (!caller.attempt || room.profiles[caller.attempt.target].driver !== "claude") throw new Error("Not a Claude worker");
+        if (!caller.attempt || room.profiles[caller.attempt.target].driver !== "claude") throw new HttpError(400, "Not a Claude worker");
         const request = args as JsonAnswer;
         const result = await room.ask(caller.attempt, "permission", `Claude wants to use ${request.tool_name}: ${JSON.stringify(request.input)}`, {
           options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }], tool: request,
@@ -74,16 +230,25 @@ export async function serve() {
     const caller = ctx.authInfo!.extra!.caller as Caller;
     if (url.pathname.startsWith("/mcp/")) {
       const name = decodeURIComponent(url.pathname.slice("/mcp/".length));
+      if (caller.attempt && !caller.attempt.mcps.includes(name))
+        throw new HttpError(403, `Shared MCP server ${name} is not enabled for this attempt`);
       if (!caller.attempt && !caller.room && !caller.conversation)
-        throw new Error("A native MCP endpoint needs ?room=<room-id>, X-Agent-Room, or a conversation header. Get a room ID with context.");
-      return (await room.shared.get(room.roomFor(caller), name)).proxy(name);
+        throw new HttpError(400, "A native MCP endpoint needs ?room=<room-id>, X-Agent-Room, or a conversation header. Get a room ID with context.");
+      return (await room.shared.get(room.roomFor(caller), name, caller.cwd)).proxy(name);
     }
     return makeMcp(ctx, endpoint(caller), caller.attempt && room.profiles[caller.attempt.target].driver);
   }, { legacy: "stateless" });
+  let shutdown = async () => {};
   async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/health") {
+      return Response.json({
+        ok: true, pid: process.pid, port, home, startedAt,
+        activeWorkers: room.live.size, sharedMcps: room.shared.stats().connections,
+      });
+    }
     if (req.method === "GET" && url.pathname === "/") {
-      return new Response(Bun.file(new URL("../web/board.html", import.meta.url)), { headers: {
+      return new Response(boardHtml, { headers: {
         "content-type": "text/html; charset=utf-8", "referrer-policy": "no-referrer",
         "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
       } });
@@ -91,8 +256,12 @@ export async function serve() {
     const token = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
     const caller = token === boardToken ? {} : room.authenticate(token, owner);
     if (!caller) return Response.json({ error: "Agent Room credential required" }, { status: 401 });
+    if (url.pathname === "/admin/shutdown" && token === owner && req.method === "POST") {
+      queueMicrotask(() => void shutdown());
+      return Response.json({ ok: true });
+    }
     if (url.pathname === "/board/link" && token === owner && req.method === "POST")
-      return Response.json({ url: `${origin}/#${boardToken}` });
+      return Response.json({ url: `${origin}/` });
     if (url.pathname === "/board" && token === boardToken) {
       const pending = [...room.interactions].map(([id, { attempt, kind, details, question }]) =>
         ({ id, attempt, work: room.board.attempt(attempt).work, kind, details, question }));
@@ -118,6 +287,11 @@ export async function serve() {
       return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
     }
     if ((url.pathname === "/mcp" || url.pathname.startsWith("/mcp/")) && token !== boardToken) {
+      if (url.pathname.startsWith("/mcp/") && caller.attempt) {
+        const name = decodeURIComponent(url.pathname.slice("/mcp/".length));
+        if (!caller.attempt.mcps.includes(name))
+          return Response.json({ error: `Shared MCP server ${name} is not enabled for this attempt` }, { status: 403 });
+      }
       return mcp.fetch(req, { authInfo: { token, clientId: caller.attempt?.id ?? "local", scopes: [], extra: { caller: requestCaller(req, caller) } } });
     }
     if (url.pathname.startsWith("/api/") && req.method === "POST") {
@@ -126,6 +300,8 @@ export async function serve() {
         return Response.json({ error: "Agent Room credential required" }, { status: 403 });
       if (!Object.hasOwn(inputs, op) && op !== "interaction" && op !== "permission_prompt")
         return Response.json({ error: `Unknown operation ${op}` }, { status: 404 });
+      if (caller.attempt && !workerTools.includes(op as Operation) && op !== "interaction" && op !== "permission_prompt")
+        return Response.json({ error: `Operation ${op} is not allowed for a worker` }, { status: 403 });
       const result = await endpoint(requestCaller(req, caller))(op as Operation, await req.json(), {
         session: req.headers.get("x-opencode-session") ?? undefined, signal: req.signal,
       });
@@ -167,13 +343,29 @@ export async function serve() {
   const server = Bun.serve({
     hostname: "127.0.0.1", port, idleTimeout: 0, fetch: handle,
     routes: { "/board.js": new Response(boardScript, { headers: { "content-type": "text/javascript; charset=utf-8" } }) },
-    error(error) { return Response.json({ error: error.message }, { status: 400 }); },
+    error(error) {
+      if (error instanceof HttpError) return Response.json({ error: error.message }, { status: error.status });
+      if (error.name === "ZodError" || error instanceof SyntaxError) return Response.json({ error: error.message }, { status: 400 });
+      console.error(error);
+      return Response.json({ error: error.message }, { status: 500 });
+    },
   });
+  writeFileSync(pidPath, JSON.stringify({ pid: process.pid, port, startedAt }), { mode: 0o600 });
   room.recover();
   console.error(`Agent Room listening at ${origin} (${home})`);
-  for (const name of ["SIGTERM", "SIGINT"] as const) process.once(name, async () => {
-    room.close();
+  let closing = false;
+  shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    try {
+      const info = JSON.parse(readFileSync(pidPath, "utf8")) as { pid?: number };
+      if (info.pid === process.pid) unlinkSync(pidPath);
+    } catch {}
+    await room.close();
     await server.stop(true);
     await room.shared.close();
-  });
+    room.board.close();
+    process.exit(0);
+  };
+  for (const name of ["SIGTERM", "SIGINT"] as const) process.once(name, () => void shutdown());
 }
