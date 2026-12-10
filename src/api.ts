@@ -58,7 +58,7 @@ export const descriptions: Record<Operation, string> = {
   mcp_call: "Call a tool on this room's MCP connection. Agents in the same room share its live state.",
   mcp_read: "Read a resource from a shared MCP server by URI.",
   mcp_prompt: "Get a prompt from a shared MCP server by name.",
-  dispatch: "Delegate work and wait for its first question or result. If the worker is still busy at the timeout, continue with wait from the returned cursor. A worker can delegate again. Specify an absolute cwd when calling from outside a managed worker.",
+  dispatch: "Delegate work to another harness (prefer this over invoking its CLI directly) and wait for its first question or result. If the worker is still busy at the timeout, continue with wait from the returned cursor. A worker can delegate again. Specify an absolute cwd when calling from outside a managed worker.",
   read: "Read work, attempt, mailbox, room or artifact by address. Without an address, list recent work.",
   wait: "Wait for a question, result, failure or unsubmitted answer. Continue from the returned cursor. A timeout does not stop the worker.",
   post: "Post to a room or mailbox, or send a follow-up turn to a managed attempt, including one that already submitted.",
