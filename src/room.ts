@@ -7,14 +7,16 @@ import { HttpError, inputs, finished, type Artifact, type Attempt, type Caller, 
 import { home, installed, origin, profiles, profilesMtime } from "./config.ts";
 import { Board, newId } from "./storage.ts";
 import { attach } from "./workspace.ts";
-import { claudeReadTools, clearDescribeCache, describe, startWorker } from "./workers.ts";
+import { claudeReadTools, clearDescribeCache, closeProbes, describe, startWorker } from "./workers.ts";
 import { SharedMcp } from "./shared-mcp.ts";
 
 const exec = promisify(execFile);
-type Live = { controller: AbortController; worker?: Worker; busy: boolean; token: string };
+type Live = { controller: AbortController; worker?: Worker; busy: boolean; token: string; idleTimer?: Timer };
 type Interaction = { attempt: string; kind: string; details: JsonAnswer; resolve(value: JsonAnswer): void };
 const notices = new Set(["needs_input", "submitted", "turn_ended", "failed", "cancelled", "unknown"]);
 const roomAddress = (id: string) => id.startsWith("room:") ? id : `room:${id}`;
+const workerIdleMs = () => Number(process.env.AGENT_ROOM_WORKER_IDLE_MS ?? 120_000);
+const AUTO_RESUME_PROMPT = "The Agent Room daemon restarted while you were working. Continue your assignment from where you left off. Do not repeat completed work; call submit when finished.";
 
 export class Room {
   board = new Board(home);
@@ -28,6 +30,48 @@ export class Room {
   interactions = new Map<string, Interaction & { question: string }>();
   preparing = new Map<string, Promise<Receipt>>();
   stopped = false;
+  draining = false;
+  private drainResolvers: Array<() => void> = [];
+
+  busyCount(): number {
+    let n = 0;
+    for (const [id, live] of this.live) {
+      if (!live.busy) continue;
+      try { if (this.board.attempt(id).state === "running") n++; } catch {}
+    }
+    return n;
+  }
+  warmCount(): number {
+    let n = 0;
+    for (const live of this.live.values()) if (!live.busy && live.worker) n++;
+    return n;
+  }
+  private notifyDrain() {
+    if (!this.drainResolvers.length || this.busyCount() > 0) return;
+    const waiters = this.drainResolvers.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+  async drain(timeoutMs = 300_000): Promise<{ drained: boolean; remaining: number }> {
+    this.draining = true;
+    for (const [id, live] of [...this.live]) {
+      if (!live.busy) void this.release(id);
+    }
+    if (this.busyCount() === 0) return { drained: true, remaining: 0 };
+    await new Promise<void>(resolve => {
+      const done = () => {
+        clearTimeout(timer);
+        const i = this.drainResolvers.indexOf(done);
+        if (i >= 0) this.drainResolvers.splice(i, 1);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, timeoutMs));
+      timer.unref?.();
+      this.drainResolvers.push(done);
+      this.notifyDrain();
+    });
+    const remaining = this.busyCount();
+    return { drained: remaining === 0, remaining };
+  }
 
   private reloadProfiles() {
     const next = profilesMtime();
@@ -50,9 +94,12 @@ export class Room {
       const a = this.board.attempt(row.id);
       const parked = a.state === "idle" || a.state === "waiting_on_child";
       if (!this.profiles[a.target]) this.publish(a, "failed", `Unknown target profile ${a.target}`, {}, "failed");
-      else if (a.state === "queued" || (!a.session && this.profiles[a.target].driver === "acp")) this.enqueue(a, this.firstPrompt(a));
+      else if (a.state === "queued" || (a.state === "running" && !a.session)) this.enqueue(a, this.firstPrompt(a));
       else if (!a.resumable) this.publish(a, "failed", `Daemon restarted and ${a.target} cannot resume its session. Dispatch a new attempt.`, {}, "failed");
-      else if (!parked) this.publish(a, "unknown", "Daemon restarted; the old worker connection is gone. Resume the saved session or dispatch a new attempt.", {}, "unknown");
+      else if (a.state === "running") {
+        this.board.append(a, "resumed", "Daemon restarted; automatically resuming saved session.");
+        this.enqueue(a, AUTO_RESUME_PROMPT);
+      } else if (!parked) this.publish(a, "unknown", "Daemon restarted; the old worker connection is gone. Resume the saved session or dispatch a new attempt.", {}, "unknown");
     }
     for (const row of db.query<{ entry: number }, []>("SELECT entry FROM deliveries WHERE status='queued'").all()) void this.deliver(row.entry);
   }
@@ -201,6 +248,7 @@ export class Room {
     return promise;
   }
   async create(input: Input<"dispatch">, caller: Caller, who: string, key: string): Promise<Receipt> {
+    if (this.draining && !caller.attempt) throw new HttpError(503, "Agent Room is draining for shutdown");
     this.reloadProfiles();
     const db = this.board.db;
     // Before room-scoped callers, named CLI dispatches were recorded under "local".
@@ -265,7 +313,10 @@ export class Room {
   }
   enqueue(a: Attempt, text?: string) {
     if (finished(a.state)) throw new Error(`Attempt is ${a.state}`);
+    if (this.draining) return;
     const live = this.runtime(a.id);
+    clearTimeout(live.idleTimer);
+    live.idleTimer = undefined;
     if (!live.busy) void this.run(a, live, text);
   }
   async start(a: Attempt, live: Live) {
@@ -284,6 +335,8 @@ export class Room {
     this.board.db.prepare("UPDATE attempts SET resumable=? WHERE id=?").run(Number(live.worker.canDetach), a.id);
   }
   async run(a: Attempt, live: Live, prompt?: string) {
+    clearTimeout(live.idleTimer);
+    live.idleTimer = undefined;
     live.busy = true;
     const signal = live.controller.signal;
     const db = this.board.db;
@@ -312,7 +365,7 @@ export class Room {
         }
         if (signal.aborted || finished(this.board.attempt(a.id).state)) break;
         prompt = undefined;
-        if (this.board.nextDelivery(a.id)) continue;
+        if (!this.draining && this.board.nextDelivery(a.id)) continue;
         const children = db.query<{ id: string; state: State }, [string]>("SELECT id,state FROM attempts WHERE parent=? AND opencode IS NULL AND delivery='wake'").all(a.id);
         const pending = [...this.interactions.values()];
         // A child asking this parent a question is waiting on this turn; only a permission, answered by the top requester, keeps it busy.
@@ -329,15 +382,31 @@ export class Room {
         this.publish(a, "failed", String(error), {}, "failed");
     } finally {
       live.busy = false;
-      if (live.worker?.canDetach || finished(this.board.attempt(a.id).state)) void this.release(a.id);
+      this.notifyDrain();
+      const state = this.board.attempt(a.id).state;
+      const idleMs = workerIdleMs();
+      const stayWarm = !this.draining && !!live.worker?.keepWarm && idleMs > 0
+        && (state === "idle" || state === "waiting_on_child" || state === "submitted");
+      if (stayWarm) {
+        clearTimeout(live.idleTimer);
+        live.idleTimer = setTimeout(() => {
+          if (!live.busy && this.live.get(a.id) === live) void this.release(a.id);
+        }, idleMs);
+        live.idleTimer.unref?.();
+      } else if (live.worker?.canDetach || finished(state) || this.draining) {
+        void this.release(a.id);
+      }
     }
   }
   release(id: string): Promise<void> {
     const live = this.live.get(id);
     if (!live) return Promise.resolve();
+    clearTimeout(live.idleTimer);
+    live.idleTimer = undefined;
     this.callbacks.delete(live.token);
     live.controller.abort();
     this.live.delete(id);
+    this.notifyDrain();
     return live.worker?.close?.() ?? Promise.resolve();
   }
   publish(a: Attempt, kind: string, text: string, data: JsonAnswer, state?: State, artifacts: Artifact[] = [], requester = a) {
@@ -454,6 +523,7 @@ export class Room {
         while (requester.parent && !requester.opencode) requester = this.board.attempt(requester.parent);
       }
       this.publish(a, "needs_input", question, { ...details, interaction, kind, sourceAttempt: a.id, sourceWork: a.work }, "needs_input", [], requester);
+      this.notifyDrain();
       return await result.promise;
     } finally {
       this.interactions.delete(interaction);
@@ -556,6 +626,6 @@ export class Room {
   async close() {
     this.stopped = true;
     const closing = [...this.live.keys()].map(id => this.release(id));
-    await Promise.allSettled(closing);
+    await Promise.allSettled([...closing, closeProbes()]);
   }
 }

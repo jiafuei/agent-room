@@ -301,11 +301,16 @@ function renderTask() {
   $("chips").replaceChildren(
     h("span", { class: "chip state", style: `--c: var(--${a.state})` }, h("span", { class: "dot" }), label),
     h("span", { class: "chip" }, h("b", {}, a.target), a.model ? ` · ${a.model}` : ""),
-    a.effort ? h("span", { class: "chip" }, `effort ${a.effort}`) : null,
+    ...(a.effort ? [h("span", { class: "chip" }, `effort ${a.effort}`)] : []),
     h("span", { class: "chip" }, permissionLabel[a.permissions] ?? a.permissions),
     h("span", { class: "chip path", title: a.cwd }, a.cwd.replace(/^\/home\/[^/]+/, "~")),
   );
-  const controls: HTMLElement[] = [h("button", { class: "btn", title: "Hand off to another agent (⇧H)", onclick: () => openDispatch({ work: w.id }) }, "Hand off")];
+  const retryable = ["failed", "cancelled", "unknown"].includes(a.state);
+  const controls: HTMLElement[] = [
+    h("button", { class: "btn", title: "Hand off to another agent (⇧H)", onclick: () => openDispatch({ work: w.id }) }, "Hand off"),
+    h("button", { class: "btn", title: retryable ? "Retry with prefilled settings (⇧R)" : "Duplicate as new work (⇧R)",
+      onclick: () => openDispatch(retryable ? { work: w.id, from: a } : { from: a }) }, retryable ? "Retry" : "Duplicate"),
+  ];
   if (!finished(a.state)) controls.push(h("button", { class: "btn danger", title: "Cancel (⇧X)", onclick: (e: Event) => cancel(e.currentTarget as HTMLButtonElement) }, "Cancel"));
   $("controls").replaceChildren(...controls);
   $("tabs").replaceChildren(...(w.attempts.length > 1 ? w.attempts.map((x, i) =>
@@ -314,6 +319,40 @@ function renderTask() {
 }
 
 let dockMode = "";
+let loadedDockChoice = "";
+async function loadDockChoices(target: string, model = "") {
+  const targetEl = document.getElementById("dock-target") as HTMLSelectElement | null;
+  const modelEl = document.getElementById("dock-model") as HTMLInputElement | null;
+  const effortEl = document.getElementById("dock-effort") as HTMLInputElement | null;
+  if (!targetEl || !modelEl || !effortEl) return;
+  const key = JSON.stringify([target, model]);
+  loadedDockChoice = key;
+  try {
+    const info = await fetchChoices(target, model);
+    if (targetEl.value !== target || modelEl.value.trim() !== model) return;
+    const models: string[] = info.available?.model?.values ?? [];
+    const efforts: string[] = info.available?.effort?.values ?? [];
+    if (!model) {
+      targetModels.set(target, models);
+      $("dock-models").replaceChildren(...models.map(v => h("option", { value: v })));
+      modelEl.placeholder = info.available?.model?.default ?? "model";
+    }
+    $("dock-efforts").replaceChildren(...efforts.map(v => h("option", { value: v })));
+    effortEl.placeholder = info.available?.effort?.default ?? "effort";
+  } catch {
+    loadedDockChoice = "";
+  }
+}
+function syncDockModelChoices() {
+  const targetEl = document.getElementById("dock-target") as HTMLSelectElement | null;
+  const modelEl = document.getElementById("dock-model") as HTMLInputElement | null;
+  if (!targetEl || !modelEl) return;
+  const target = targetEl.value, val = modelEl.value.trim();
+  if (!target) return;
+  if ((val === "" || targetModels.get(target)?.includes(val)) && JSON.stringify([target, val]) !== loadedDockChoice) {
+    void loadDockChoices(target, val);
+  }
+}
 function renderDock(a: Row) {
   const mode = ["submitted"].includes(a.state) && a.resumable ? "reopen"
     : a.state === "unknown" && a.has_session ? "resume"
@@ -330,11 +369,26 @@ function renderDock(a: Row) {
   input.placeholder = labels[mode][1];
   if (mode === dockMode) return;
   dockMode = mode;
+  loadedDockChoice = "";
   const extra: HTMLElement[] = [];
-  if (mode === "handoff") extra.push(h("select", { id: "dock-target", "aria-label": "Agent" },
-    ...targets.map(name => h("option", { value: name, selected: name === a.target }, name))));
+  if (mode === "handoff") {
+    const targetSelect = h("select", { id: "dock-target", "aria-label": "Agent", onchange: () => {
+      ($<HTMLInputElement>("dock-model")).value = "";
+      ($<HTMLInputElement>("dock-effort")).value = "";
+      loadedDockChoice = "";
+      void loadDockChoices(targetSelect.value);
+    } }, ...targets.map(name => h("option", { value: name, selected: name === a.target }, name)));
+    const modelInput = h("input", { id: "dock-model", list: "dock-models", "aria-label": "Model", placeholder: "model", autocomplete: "off",
+      oninput: syncDockModelChoices, onchange: syncDockModelChoices });
+    const effortInput = h("input", { id: "dock-effort", list: "dock-efforts", "aria-label": "Effort", placeholder: "effort", autocomplete: "off" });
+    extra.push(targetSelect, modelInput, effortInput);
+  }
   extra.push(h("button", { class: "btn primary", id: "dock-send" }, mode === "resume" ? "Resume" : mode === "handoff" ? "Hand off" : "Send"));
-  $("dock-extra").replaceChildren(h("div", { style: "display:flex;gap:6px" }, ...extra));
+  $("dock-extra").replaceChildren(h("div", { class: "dock-controls" }, ...extra));
+  if (mode === "handoff") {
+    const initialTarget = (document.getElementById("dock-target") as HTMLSelectElement | null)?.value;
+    if (initialTarget) void loadDockChoices(initialTarget);
+  }
 }
 async function sendDock() {
   const { w, a } = current();
@@ -344,9 +398,11 @@ async function sendDock() {
   await run($("dock-send") as HTMLButtonElement, async () => {
     let next = a.id;
     if (dockMode === "resume") await api("/api/resume", { attempt: a.id, text });
-    else if (dockMode === "handoff")
-      next = (await api<Receipt>("/api/dispatch", { target: $<HTMLSelectElement>("dock-target").value, goal: text, work: w.id, timeout_ms: 0 })).attempt;
-    else await api("/api/post", { to: a.id, text });
+    else if (dockMode === "handoff") {
+      const model = ($<HTMLInputElement>("dock-model").value.trim()) || undefined;
+      const effort = ($<HTMLInputElement>("dock-effort").value.trim()) || undefined;
+      next = (await api<Receipt>("/api/dispatch", { target: $<HTMLSelectElement>("dock-target").value, goal: text, work: w.id, model, effort, timeout_ms: 0 })).attempt;
+    } else await api("/api/post", { to: a.id, text });
     input.value = "";
     autosize(input);
     await loadBoard();
@@ -800,6 +856,18 @@ function attemptStep(step: number) {
 const describe = new Map<string, Promise<any>>();
 const targetModels = new Map<string, string[]>();
 let loadedChoice = "";
+function fetchChoices(target: string, model = "") {
+  const key = JSON.stringify([target, model]);
+  let pending = describe.get(key);
+  if (!pending) {
+    pending = api("/api/targets", model ? { target, model } : { target, full: true }).catch(error => {
+      describe.delete(key);
+      throw error;
+    });
+    describe.set(key, pending);
+  }
+  return pending;
+}
 async function loadChoices(target: string, model = "") {
   const form = $<HTMLFormElement>("dispatch-form");
   const targetSelect = form.elements.namedItem("target") as HTMLSelectElement;
@@ -807,11 +875,10 @@ async function loadChoices(target: string, model = "") {
   const effortInput = form.elements.namedItem("effort") as HTMLInputElement;
   const key = JSON.stringify([target, model]);
   loadedChoice = key;
-  if (!describe.has(key)) describe.set(key, api("/api/targets", model ? { target, model } : { target, full: true }));
   const note = $("dispatch-note");
   note.textContent = model ? `Loading effort options for ${model}…` : `Loading ${target}'s models…`;
   try {
-    const info = await describe.get(key);
+    const info = await fetchChoices(target, model);
     if (targetSelect.value !== target || modelInput.value.trim() !== model) return;
     const models: string[] = info.available?.model?.values ?? [];
     const efforts: string[] = info.available?.effort?.values ?? [];
@@ -826,34 +893,54 @@ async function loadChoices(target: string, model = "") {
       ? `${model} · ${efforts.length ? efforts.join(", ") : "no effort setting"}`
       : models.length ? `${models.length} models · ${efforts.length ? efforts.join(", ") : "no effort setting"}` : "Model and effort are free text for this agent.";
   } catch (error) {
-    describe.delete(key);
     loadedChoice = "";
     note.textContent = `Couldn't load ${target}'s models: ${error instanceof Error ? error.message : error}`;
   }
 }
-function openDispatch(prefill: { work?: string } = {}) {
+function openDispatch(prefill: { work?: string; from?: Row } = {}) {
   const dialog = $<HTMLDialogElement>("dispatch");
   const form = $<HTMLFormElement>("dispatch-form");
   const w = prefill.work ? works.get(prefill.work) : undefined;
+  const from = prefill.from;
   form.reset();
   form.work.value = w?.id ?? "";
-  $("dispatch-title").textContent = w ? `Hand off · ${w.latest.goal.slice(0, 48)}` : "Dispatch work";
+  $("dispatch-title").textContent = from
+    ? `${w ? "Retry" : "Duplicate"} · ${from.goal.slice(0, 48)}`
+    : w ? `Hand off · ${w.latest.goal.slice(0, 48)}` : "Dispatch work";
   const select = form.elements.namedItem("target") as HTMLSelectElement;
   select.replaceChildren(...targets.map(name => h("option", { value: name }, name)));
-  const preferred = w ? targets.find(name => name !== w.latest.target) : localStorage.getItem("ar:target");
+  const preferred = from ? from.target : w ? targets.find(name => name !== w.latest.target) : localStorage.getItem("ar:target");
   if (preferred && targets.includes(preferred)) select.value = preferred;
   const dirs = [...new Set([...JSON.parse(localStorage.getItem("ar:dirs") ?? "[]"), ...attempts.map(a => a.cwd)])].slice(0, 12);
   $("dirs").replaceChildren(...dirs.map(d => h("option", { value: d })));
   const cwd = form.cwd as HTMLInputElement;
   cwd.required = !w;
-  cwd.value = w ? "" : dirs[0] ?? "";
+  cwd.value = w ? "" : from?.cwd ?? dirs[0] ?? "";
   cwd.placeholder = w ? `${w.latest.cwd} (inherited)` : "/path/to/project";
-  if (w) (form.querySelector(`input[name=permissions][value=${w.latest.permissions}]`) as HTMLInputElement).checked = true;
+  const modelInput = form.elements.namedItem("model") as HTMLInputElement;
+  const effortInput = form.elements.namedItem("effort") as HTMLInputElement;
+  const goalInput = form.goal as HTMLTextAreaElement;
+  if (from) {
+    goalInput.value = from.goal;
+    if (from.model) modelInput.value = from.model;
+    if (from.effort) effortInput.value = from.effort;
+  }
+  const perms = from?.permissions ?? w?.latest.permissions;
+  if (perms) (form.querySelector(`input[name=permissions][value=${perms}]`) as HTMLInputElement).checked = true;
   dialog.showModal();
-  (form.goal as HTMLTextAreaElement).focus();
+  goalInput.focus();
   loadedChoice = "";
-  if (select.value) void loadChoices(select.value);
-  else $("dispatch-note").textContent = "No installed targets. Run agent-room targets --all to see configured targets.";
+  if (select.value) {
+    if (from?.model) {
+      void fetchChoices(select.value).then(info => {
+        const models: string[] = info.available?.model?.values ?? [];
+        targetModels.set(select.value, models);
+        $("models").replaceChildren(...models.map(v => h("option", { value: v })));
+        modelInput.placeholder = info.available?.model?.default ?? "harness default";
+      }).catch(() => {});
+      void loadChoices(select.value, from.model);
+    } else void loadChoices(select.value);
+  } else $("dispatch-note").textContent = "No installed targets. Run agent-room targets --all to see configured targets.";
 }
 function syncModelChoices(form: HTMLFormElement) {
   const target = (form.elements.namedItem("target") as HTMLSelectElement).value;
@@ -905,6 +992,8 @@ function paletteCommands(): Command[] {
   return [
     { group: "Actions", label: "Dispatch new work", hint: "N", run: () => openDispatch() },
     ...(w ? [{ group: "Actions", label: "Hand off selected work", hint: "⇧H", run: () => openDispatch({ work: w.id }) }] : []),
+    ...(w && a ? [{ group: "Actions", label: ["failed", "cancelled", "unknown"].includes(a.state) ? "Retry selected attempt" : "Duplicate selected attempt", hint: "⇧R",
+      run: () => openDispatch(["failed", "cancelled", "unknown"].includes(a.state) ? { work: w.id, from: a } : { from: a }) }] : []),
     ...(a && !finished(a.state) ? [{ group: "Actions", label: `Cancel ${a.target}'s attempt`, hint: "⇧X", run: () => void cancel() }] : []),
     ...(pending.length ? [{ group: "Actions", label: "Jump to next question", hint: "G", run: nextPending }] : []),
     { group: "Actions", label: "Toggle thoughts", hint: "T", run: toggleThoughts },
@@ -1022,7 +1111,9 @@ document.addEventListener("keydown", e => {
     j: () => move(1), k: () => move(-1),
     h: () => selectedWork && toggle(selectedWork, false), l: () => selectedWork && toggle(selectedWork, true),
     "[": () => attemptStep(-1), "]": () => attemptStep(1),
-    n: () => openDispatch(), H: () => selectedWork && openDispatch({ work: selectedWork }), X: () => void cancel(),
+    n: () => openDispatch(), H: () => selectedWork && openDispatch({ work: selectedWork }),
+    R: () => { const { w, a } = current(); if (w && a) openDispatch(["failed", "cancelled", "unknown"].includes(a.state) ? { work: w.id, from: a } : { from: a }); },
+    X: () => void cancel(),
     c: () => dockInput.focus(), g: nextPending, t: toggleThoughts, "/": () => $("search").focus(),
     "\\": toggleInspector, "?": () => $<HTMLDialogElement>("help").showModal(),
     Escape: () => $("app").classList.remove("reading", "show-insp"),

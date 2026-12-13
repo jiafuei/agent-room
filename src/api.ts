@@ -110,6 +110,7 @@ export interface WorkerHost {
 }
 export interface Worker {
   canDetach: boolean;
+  keepWarm?: boolean;
   turn(text: string): Promise<{ text: string; stopReason: string }>;
   close?(): Promise<void>;
 }

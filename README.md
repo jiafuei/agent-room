@@ -15,7 +15,7 @@ From your local Agent Room checkout directory, install dependencies:
 bun install --frozen-lockfile
 ```
 
-CLI and MCP commands auto-start the background daemon automatically on first use. Use `./src/cli.ts status`, `stop`, `restart`, and `logs` to manage it, or `./src/cli.ts serve` to run it in the foreground.
+CLI and MCP commands auto-start the background daemon automatically on first use. Use `./src/cli.ts status`, `stop [--drain]`, `restart [--drain]`, and `logs` to manage it, or `./src/cli.ts serve` to run it in the foreground.
 
 ## 2. Get your first reply
 
@@ -165,7 +165,7 @@ Direct HTTP clients authenticate with `Authorization: Bearer <token>` using the 
   }
   ```
   ACP profiles default to HTTP MCP callbacks unless `"mcp"` is set to `"stdio"` or `"none"`. `env` sets environment variables for every launch of the harness, on top of the `serve` environment. `readOnlyEnv` adds variables for read-only attempts and wins over `env`; the built-in `opencode` profile uses it to deny edits and bash. Room can only refuse what a harness asks about, so read-only is best effort elsewhere: AGY refuses commands but can still edit files without asking.
-- **Interruptions:** If a worker ends its turn without calling `submit` (for example, hitting a token limit), its output is recorded as `turn_ended` and you can continue it with `post`. If a daemon restart interrupts an in-flight worker, its state becomes `unknown`; use `resume` if that harness supports session resume.
+- **Interruptions and warm sessions:** Resumable ACP workers stay warm between turns for 2 minutes (`AGENT_ROOM_WORKER_IDLE_MS`, set to `0` to detach immediately) so follow-ups avoid respawn overhead. Use `stop --drain` or `restart --drain` to let active turns finish before shutting down. If a daemon restarts while a resumable worker is mid-turn, Agent Room automatically resumes its saved session on startup; if it was waiting on human input (`needs_input`), its state becomes `unknown` so you can `resume` with a new prompt. If a worker ends its turn without calling `submit` (for example, hitting a token limit), its output is recorded as `turn_ended` and you can continue it with `post`.
 - **Tests:** Run `bun test` from the checkout directory to execute the offline ACP/MCP subprocess round-trip suite (no model credentials required).
 
 ## License

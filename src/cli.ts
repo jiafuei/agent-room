@@ -15,8 +15,8 @@ const help = `Agent Room · local cross-harness dispatch
 
   agent-room serve                         Start the daemon in the foreground
   agent-room status                        Show background daemon status
-  agent-room stop                          Stop the background daemon
-  agent-room restart                       Restart the background daemon
+  agent-room stop [--drain] [--timeout MS] Stop the background daemon
+  agent-room restart [--drain] [--timeout MS] Restart the background daemon
   agent-room logs [--lines N] [--follow]   Show daemon logs
   agent-room mcp [SERVER] [--room ID]      Serve room tools or a named MCP over stdio
   agent-room context [ROOM]                Get a room ID or join a named room
@@ -172,9 +172,14 @@ async function main(argv: string[]) {
     }
     return;
   }
-  if (cmd === "stop") { console.log(JSON.stringify(await stopDaemon(), null, 2)); return; }
-  if (cmd === "restart") {
-    await stopDaemon();
+  if (cmd === "stop" || cmd === "restart") {
+    const { values } = parseArgs({ args, options: {
+      drain: { type: "boolean" },
+      timeout: { type: "string" },
+    } });
+    const opts = { drain: values.drain, timeoutMs: values.timeout ? Number(values.timeout) : undefined };
+    const stopped = await stopDaemon(opts);
+    if (cmd === "stop") { console.log(JSON.stringify(stopped, null, 2)); return; }
     await ensureDaemon();
     console.log(JSON.stringify({ running: true, ...await daemonHealth(), url: origin, log: logPath }, null, 2));
     return;

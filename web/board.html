@@ -296,7 +296,10 @@
     .dock textarea { border: 0; outline: none; background: #0000; resize: none; min-height: 22px; max-height: 200px; line-height: 1.5; font-size: 13.5px; padding: 3px 0; }
     .dock .hint { display: flex; gap: 10px; align-items: center; justify-content: space-between; margin-top: 6px; color: var(--ink-3); font-size: 11.5px; }
     .dock .hint .mode { color: var(--ink-2); }
-    .dock select { height: 28px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-2); padding: 0 6px; }
+    .dock select, .dock input { height: 28px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-2); padding: 0 6px; color: var(--ink); font-size: 12px; }
+    .dock-controls { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+    #dock-model { width: 155px; max-width: 28vw; }
+    #dock-effort { width: 82px; }
 
     /* Inspector */
     .section { padding: 14px 16px; border-bottom: 1px solid var(--border); }
@@ -456,6 +459,7 @@
             </div>
             <div class="hint"><span class="mode" id="dock-mode"></span><span><kbd>⌘</kbd> <kbd>↵</kbd> send · <kbd>C</kbd> focus</span></div>
           </form>
+          <datalist id="dock-models"></datalist><datalist id="dock-efforts"></datalist>
         </div>
       </main>
 
@@ -520,8 +524,8 @@
           <kbd>H</kbd><span>Collapse</span><kbd>L</kbd><span>Expand</span>
           <kbd>[</kbd><span>Previous attempt</span><kbd>]</kbd><span>Next attempt</span>
           <kbd>N</kbd><span>Dispatch</span><kbd>⇧H</kbd><span>Hand off</span>
-          <kbd>C</kbd><span>Follow-up</span><kbd>⇧X</kbd><span>Cancel attempt</span>
-          <kbd>G</kbd><span>Next question</span><kbd>T</kbd><span>Toggle thoughts</span>
+          <kbd>⇧R</kbd><span>Retry / duplicate</span><kbd>⇧X</kbd><span>Cancel attempt</span>
+          <kbd>C</kbd><span>Follow-up</span><kbd>G</kbd><span>Next question</span>
           <kbd>/</kbd><span>Search</span><kbd>\</kbd><span>Inspector</span>
           <kbd>⌘K</kbd><span>Commands</span><kbd>?</kbd><span>This help</span>
         </div>

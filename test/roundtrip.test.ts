@@ -16,7 +16,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 
 const cli = join(import.meta.dir, "../src/cli.ts");
-async function startRoom() {
+async function startRoom(extraEnv: Record<string, string> = {}) {
   const root = await mkdtemp(join(tmpdir(), "agent-room-roundtrip-"));
   const home = join(root, "room"), cwd = join(root, "repo");
   await mkdir(home); await mkdir(cwd);
@@ -25,7 +25,7 @@ async function startRoom() {
   const port = (socket.address() as AddressInfo).port;
   await new Promise<void>(resolve => socket.close(() => resolve()));
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, XDG_CONFIG_HOME: join(root, ".config"),
-    AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(port) };
+    AGENT_ROOM_HOME: home, AGENT_ROOM_PORT: String(port), ...extraEnv };
   for (const key of ["AGENT_ROOM_MCP_CONFIG", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID"]) delete env[key];
   delete env.AGENT_ROOM_TOKEN;
   await writeFile(join(home, "profiles.json"), JSON.stringify({ fixture: {
@@ -497,4 +497,96 @@ test("targets discovers model-specific effort choices and applies profile defaul
   }));
   const staleProfileDefault = await call("targets", { target: "fixture" });
   assert.deepEqual(staleProfileDefault.available.effort.values, ["low", "high"]);
+}, 30000);
+
+test("Host header guard, warm ACP session reuse, graceful drain, auto-resume, and broken MCP isolation", async () => {
+  const { call, cwd, root, env, restart } = await startRoom({
+    AGENT_ROOM_WORKER_IDLE_MS: "250",
+    AGENT_ROOM_PROBE_IDLE_MS: "250",
+  });
+  const port = env.AGENT_ROOM_PORT!;
+
+  // 1. Host header guard blocks DNS rebinding while preserving localhost convenience.
+  const okBoard = await fetch(`http://127.0.0.1:${port}/`);
+  assert.equal(okBoard.status, 200);
+  const badHost = await fetch(`http://127.0.0.1:${port}/`, { headers: { Host: `evil.example:${port}` } });
+  assert.equal(badHost.status, 403);
+
+  // 2. Broken unrelated MCP config does not break valid MCP discovery.
+  await mkdir(join(root, ".cursor"), { recursive: true });
+  await writeFile(join(root, ".cursor/mcp.json"), "{broken jsonc");
+  await writeFile(join(cwd, ".mcp.json"), JSON.stringify({ mcpServers: {
+    good: { command: process.execPath, args: [join(import.meta.dir, "fixture-mcp.ts")] },
+  } }));
+  const mcpRes = await fetch(`http://127.0.0.1:${port}/api/mcp_list`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${(await readFile(join(env.AGENT_ROOM_HOME!, "token"), "utf8")).trim()}`,
+      "x-agent-room-cwd": cwd,
+    },
+    body: JSON.stringify({}),
+  });
+  assert.equal(mcpRes.status, 200);
+  assert.deepEqual(await mcpRes.json(), ["good"]);
+
+  // 3. Warm ACP session reuses the same subprocess PID across follow-up turns, then detaches after idle TTL.
+  const first = await call("dispatch", { target: "fixture", goal: "Report pid", cwd });
+  assert.equal(first.entry.kind, "submitted");
+  const pid1 = first.entry.text;
+  let healthWarm = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+  for (let i = 0; i < 20 && healthWarm.warmWorkers !== 1; i++) {
+    await Bun.sleep(15);
+    healthWarm = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+  }
+  assert.equal(healthWarm.warmWorkers, 1);
+  assert.equal(healthWarm.activeWorkers, 0);
+
+  await call("post", { to: first.attempt, text: "Report pid" });
+  const second = await call("wait", { work: first.work, after: first.after });
+  assert.equal(second.entry.kind, "submitted");
+  assert.equal(second.entry.text, pid1);
+
+  await Bun.sleep(400);
+  const healthCold = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+  assert.equal(healthCold.warmWorkers, 0);
+
+  // 4. Graceful cancel sends session/cancel and marks attempt cancelled.
+  const hanging: Receipt = await call("dispatch", { target: "fixture", goal: "Hang until killed", cwd, timeout_ms: 0 });
+  for (let i = 0; i < 40; i++) {
+    const view = await call("read", { address: hanging.attempt });
+    if (view.attempt.state === "running" && view.attempt.session) break;
+    await Bun.sleep(25);
+  }
+  const cancelled = await call("cancel", { attempt: hanging.attempt });
+  assert.equal(cancelled.state, "cancelled");
+
+  // 5. Non-drained restart automatically resumes an interrupted running session.
+  const interrupted: Receipt = await call("dispatch", { target: "fixture", goal: "Hang until killed", cwd, timeout_ms: 0 });
+  for (let i = 0; i < 40; i++) {
+    const view = await call("read", { address: interrupted.attempt });
+    if (view.attempt.state === "running" && view.attempt.session) break;
+    await Bun.sleep(25);
+  }
+  await restart();
+  const autoResumed = await call("wait", { work: interrupted.work, after: interrupted.after });
+  assert.equal(autoResumed.entry.kind, "submitted");
+  assert.equal(autoResumed.entry.text, "Resumed cleanly");
+
+  // 6. Graceful --drain waits for an in-flight turn to finish before stopping the daemon.
+  const slow: Receipt = await call("dispatch", { target: "fixture", goal: "Slow task", cwd, timeout_ms: 0 });
+  for (let i = 0; i < 40; i++) {
+    const view = await call("read", { address: slow.attempt });
+    if (view.attempt.state === "running") break;
+    await Bun.sleep(25);
+  }
+  const drained = spawnSync(process.execPath, [cli, "stop", "--drain", "--timeout", "5000"], { env, encoding: "utf8" });
+  assert.equal(drained.status, 0, drained.stderr);
+  assert.equal(JSON.parse(drained.stdout).stopped, true);
+  // Start again and verify the slow task submitted cleanly before shutdown.
+  const restarted = spawnSync(process.execPath, [cli, "restart"], { env, encoding: "utf8" });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  const slowResult = await call("wait", { work: slow.work, after: slow.after });
+  assert.equal(slowResult.entry.kind, "submitted");
+  assert.equal(slowResult.entry.text, "Slow done");
 }, 30000);

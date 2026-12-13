@@ -10,7 +10,8 @@ import { makeMcp, workerTools, type Endpoint } from "./mcp.ts";
 import { Room } from "./room.ts";
 
 export interface DaemonHealth {
-  ok: true; pid: number; port: number; home: string; startedAt: string; activeWorkers: number; sharedMcps: number;
+  ok: true; pid: number; port: number; home: string; startedAt: string;
+  activeWorkers: number; warmWorkers: number; draining: boolean; sharedMcps: number;
 }
 
 export function clientToken() {
@@ -101,18 +102,21 @@ export async function ensureDaemon(): Promise<void> {
   }
 }
 
-export async function stopDaemon(): Promise<{ stopped: boolean; pid?: number }> {
+export async function stopDaemon(options: { drain?: boolean; timeoutMs?: number } = {}): Promise<{ stopped: boolean; pid?: number }> {
   const health = await daemonHealth();
   if (health) {
+    const drain = Boolean(options.drain);
+    const timeoutMs = options.timeoutMs ?? 300_000;
     try {
       const token = readFileSync(tokenPath, "utf8").trim();
       await fetch(`${origin}/admin/shutdown`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(drain ? { drain: true, timeout_ms: timeoutMs } : {}),
         signal: AbortSignal.timeout(2000),
       });
     } catch {}
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + (drain ? timeoutMs : 0) + 5000;
     while (Date.now() < deadline) {
       if (!await daemonHealth()) return { stopped: true, pid: health.pid };
       await Bun.sleep(50);
@@ -240,11 +244,15 @@ export async function serve() {
   }, { legacy: "stateless" });
   let shutdown = async () => {};
   async function handle(req: Request): Promise<Response> {
+    const host = req.headers.get("host");
+    if (host && !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host))
+      return Response.json({ error: "Invalid Host header" }, { status: 403 });
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/health") {
       return Response.json({
         ok: true, pid: process.pid, port, home, startedAt,
-        activeWorkers: room.live.size, sharedMcps: room.shared.stats().connections,
+        activeWorkers: room.busyCount(), warmWorkers: room.warmCount(), draining: room.draining,
+        sharedMcps: room.shared.stats().connections,
       });
     }
     if (req.method === "GET" && url.pathname === "/") {
@@ -257,6 +265,16 @@ export async function serve() {
     const caller = token === boardToken ? {} : room.authenticate(token, owner);
     if (!caller) return Response.json({ error: "Agent Room credential required" }, { status: 401 });
     if (url.pathname === "/admin/shutdown" && token === owner && req.method === "POST") {
+      let body: { drain?: boolean; timeout_ms?: number } = {};
+      try {
+        const text = await req.text();
+        if (text.trim()) body = JSON.parse(text);
+      } catch {}
+      if (body.drain) {
+        const timeoutMs = typeof body.timeout_ms === "number" && Number.isFinite(body.timeout_ms) ? body.timeout_ms : 300_000;
+        void room.drain(timeoutMs).then(() => shutdown());
+        return Response.json({ ok: true, draining: true });
+      }
       queueMicrotask(() => void shutdown());
       return Response.json({ ok: true });
     }

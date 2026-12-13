@@ -14,14 +14,15 @@ export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "
     ? "You are an Agent Room worker. Prefer dispatch over invoking another agent CLI directly when calling models on other harnesses. Use ask to ask your requester, dispatch to delegate (it waits for the first result), and submit to finish."
     : "Prefer targets and dispatch over invoking another agent CLI directly when calling models on other harnesses. The MCP catalog is shared; live state belongs to a room. Reuse the returned room ID on follow-up MCP calls and dispatches. Use context to get or join a room. Workers inherit their room. dispatch waits for the first result; use wait(work,after) for later replies." });
   for (const op of worker ? workerTools : Object.keys(inputs) as Operation[]) {
-    const schema = worker && op === "dispatch" ? inputs.dispatch.omit({ room: true, permissions: true, mcps: true }) : inputs[op];
+    const schema = (worker && op === "dispatch" ? inputs.dispatch.omit({ room: true, permissions: true, mcps: true }) : inputs[op]) as z.ZodTypeAny;
     server.registerTool(op, { description: descriptions[op], inputSchema: schema },
       async (args, ctx) => {
         const session = ctx.mcpReq._meta?.["ai.opencode/sessionID"];
         const options = { session: typeof session === "string" ? session : undefined, signal: ctx.mcpReq.signal };
         if (op === "mcp_call") return await invoke(op, args, options) as CallToolResult;
         // A permission answered without an option is shown to the user as a form.
-        if (op === "answer" && "interaction" in args && args.answer === undefined) {
+        const record = args as Record<string, unknown>;
+        if (op === "answer" && typeof record.interaction === "string" && record.answer === undefined) {
           const pending = await invoke("interaction", args, options) as { kind: string; question: string; details: JsonAnswer };
           if (pending.kind === "permission") {
             const choices = pending.details.options as Array<{ optionId: string; name: string }>;
@@ -32,7 +33,7 @@ export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "
               throw new Error(`${message}\nThis client cannot show a form. Pass answer: {"option": "<option-id>"}.`);
             let selection;
             if (context.era === "modern") {
-              const key = String(args.interaction);
+              const key = record.interaction;
               if (!ctx.mcpReq.inputResponses?.[key]) return inputRequired({
                 inputRequests: { [key]: inputRequired.elicit({ message, requestedSchema: schema }) },
               });
@@ -43,8 +44,8 @@ export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "
                 { signal: options.signal, timeout: 30 * 60_000 });
               if (result.action === "accept") selection = result.content;
             }
-            if (!selection) return content({ pending: args.interaction, note: "No choice made. Answer again with an option." });
-            return content(await invoke(op, { interaction: args.interaction, answer: selection }, options));
+            if (!selection) return content({ pending: record.interaction, note: "No choice made. Answer again with an option." });
+            return content(await invoke(op, { interaction: record.interaction, answer: selection }, options));
           }
         }
         return content(await invoke(op, args, options));

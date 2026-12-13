@@ -6,6 +6,7 @@ let room: { url: string; headers: { name: string; value: string }[] };
 let servers: (typeof room & { name: string })[];
 let cwd: string;
 let permission: ReturnType<typeof Promise.withResolvers<string>>;
+let cancelTurn: (() => void) | undefined;
 const modelEfforts: Record<string, { default: string; values: string[] } | undefined> = {
   fast: { default: "high", values: ["low", "high"] },
   reasoning: { default: "medium", values: ["low", "medium", "high", "max"] },
@@ -67,6 +68,10 @@ rl.on("line", async line => {
       currentEffort = params.value;
     }
     send({ id, result: { configOptions: configOptions() } });
+  }
+  if (method === "session/cancel") {
+    cancelTurn?.();
+    cancelTurn = undefined;
   }
   if (method === "session/prompt") {
     try {
@@ -136,6 +141,33 @@ rl.on("line", async line => {
         send({ method: "session/update", params: { sessionId: params.sessionId, update: {
           sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Interim report" },
         } } });
+      } else if (prompt.startsWith("Report pid")) {
+        await tool("submit", { text: String(process.pid) });
+      } else if (prompt.startsWith("Slow task")) {
+        send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Starting slow task" },
+        } } });
+        const cancelled = await new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => { cancelTurn = undefined; resolve(false); }, 350);
+          cancelTurn = () => { clearTimeout(timer); resolve(true); };
+        });
+        if (cancelled) {
+          send({ id, result: { stopReason: "cancelled" } });
+          return;
+        }
+        await tool("submit", { text: "Slow done" });
+      } else if (prompt.startsWith("Hang until killed")) {
+        send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Working..." },
+        } } });
+        const cancelled = await new Promise<boolean>(resolve => {
+          const timer = setTimeout(() => { cancelTurn = undefined; resolve(false); }, 30_000);
+          cancelTurn = () => { clearTimeout(timer); resolve(true); };
+        });
+        send({ id, result: { stopReason: cancelled ? "cancelled" : "end_turn" } });
+        return;
+      } else if (prompt.startsWith("The Agent Room daemon restarted while you were working.")) {
+        await tool("submit", { text: "Resumed cleanly" });
       } else {
         const answer: { value: string } = await tool("ask", { question: "Which fixture?" });
         const text = await readFile(`${cwd}/${answer.value}`, "utf8");

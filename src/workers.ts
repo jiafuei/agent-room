@@ -14,8 +14,58 @@ type Choices = { values: string[]; default?: string; hint?: string };
 const DESCRIBE_TTL_MS = 10 * 60_000;
 const describeCache = new Map<string, { expires: number; promise: Promise<{ model?: Choices; effort?: Choices }> }>();
 
+type ProbeConfigOption = {
+  id: string; category?: string | null; type: string; currentValue?: string | boolean;
+  options?: Array<{ value: string } | { options: Array<{ value: string }> }>;
+};
+type WarmProbe = {
+  connection: ReturnType<ClientApp["connect"]>;
+  child: ChildProcess;
+  sessionId: string;
+  initialModel?: Choices;
+  currentModel?: string;
+  currentOptions?: ProbeConfigOption[];
+  tail: Promise<unknown>;
+  idleTimer?: Timer;
+  closed: boolean;
+};
+const probePool = new Map<string, Promise<WarmProbe>>();
+const probeIdleMs = () => Number(process.env.AGENT_ROOM_PROBE_IDLE_MS ?? 60_000);
+
+function extractChoice(options: ProbeConfigOption[] | null | undefined, category: string): Choices | undefined {
+  const option = options?.find(o => o.category === category);
+  if (option?.type !== "select" || !option.options) return undefined;
+  return {
+    default: typeof option.currentValue === "string" ? option.currentValue : undefined,
+    values: option.options.flatMap(o => "options" in o ? o.options : [o]).map(o => o.value),
+  };
+}
+
+async function closeProbe(key: string, probe: WarmProbe) {
+  clearTimeout(probe.idleTimer);
+  probe.idleTimer = undefined;
+  probe.closed = true;
+  if (probePool.get(key)) {
+    const cur = await probePool.get(key)?.catch(() => undefined);
+    if (cur === probe) probePool.delete(key);
+  }
+  probe.connection.close();
+  probe.child.stdin?.end();
+  await terminate(probe.child);
+}
+
+export async function closeProbes(): Promise<void> {
+  const entries = [...probePool.entries()];
+  probePool.clear();
+  await Promise.allSettled(entries.map(async ([key, pending]) => {
+    const probe = await pending.catch(() => undefined);
+    if (probe) await closeProbe(key, probe);
+  }));
+}
+
 export function clearDescribeCache() {
   describeCache.clear();
+  void closeProbes();
 }
 
 async function terminate(child: ChildProcess, graceMs = 2000): Promise<void> {
@@ -31,38 +81,113 @@ async function terminate(child: ChildProcess, graceMs = 2000): Promise<void> {
   try { await closed; } finally { clearTimeout(kill); }
 }
 
-async function fetchDescribe(profile: Profile, requestedModel?: string): Promise<{ model?: Choices; effort?: Choices }> {
-  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
-    effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
+async function createProbe(key: string, profile: Profile): Promise<WarmProbe> {
   const child = spawn(profile.command, profile.args, { cwd: tmpdir(), env: { ...process.env, ...profile.env },
     stdio: ["pipe", "pipe", "ignore"] });
-  const connection = new ClientApp({ name: "agent-room" }).connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+  const connection = new ClientApp({ name: "agent-room" }).connect(ndJsonStream(
+    Writable.toWeb(child.stdin),
+    Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
+  ));
   try {
     await connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
     if (profile.authMethod) await connection.agent.request("authenticate", { methodId: profile.authMethod });
     const session = await connection.agent.request("session/new", { cwd: tmpdir(), mcpServers: [] });
-    let options = session.configOptions;
-    const values = (opts: typeof options, category: string) => {
-      const option = opts?.find(o => o.category === category);
-      return option?.type === "select" ? { default: option.currentValue,
-        values: option.options.flatMap(o => "options" in o ? o.options : [o]).map(o => o.value) } : undefined;
+    const options = session.configOptions as ProbeConfigOption[] | undefined;
+    const initialModel = extractChoice(options, "model");
+    const probe: WarmProbe = {
+      connection, child, sessionId: session.sessionId, initialModel,
+      currentModel: initialModel?.default, currentOptions: options, tail: Promise.resolve(), closed: false,
     };
-    const initialModel = values(options, "model");
+    child.once("close", () => {
+      clearTimeout(probe.idleTimer);
+      probe.closed = true;
+      void probePool.get(key)?.then(p => { if (p === probe) probePool.delete(key); }, () => {});
+    });
+    return probe;
+  } catch (error) {
+    connection.close();
+    child.stdin.end();
+    await terminate(child);
+    throw error;
+  }
+}
+
+function acquireProbe(key: string, profile: Profile): Promise<WarmProbe> {
+  const existing = probePool.get(key);
+  if (existing) {
+    return existing.then(probe => {
+      if (!probe.closed && probe.child.exitCode === null && probe.child.signalCode === null) return probe;
+      if (probePool.get(key) === existing) probePool.delete(key);
+      return acquireProbe(key, profile);
+    }, () => {
+      if (probePool.get(key) === existing) probePool.delete(key);
+      return acquireProbe(key, profile);
+    });
+  }
+  const created = createProbe(key, profile).catch(error => {
+    if (probePool.get(key) === created) probePool.delete(key);
+    throw error;
+  });
+  probePool.set(key, created);
+  return created;
+}
+
+function isInvalidParamError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === -32602;
+}
+
+async function fetchDescribe(profile: Profile, requestedModel?: string, attempt = 0): Promise<{ model?: Choices; effort?: Choices }> {
+  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
+    effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
+  const probeKey = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env]);
+  const probe = await acquireProbe(probeKey, profile);
+  clearTimeout(probe.idleTimer);
+  const run = probe.tail.then(async () => {
+    if (probe.closed) throw new Error("Probe closed");
     const targetModel = requestedModel ?? profile.model;
-    const modelOption = options?.find(o => o.category === "model");
-    if (targetModel && modelOption?.type === "select" && modelOption.currentValue !== targetModel) {
+    const modelOption = probe.currentOptions?.find(o => o.category === "model");
+    if (targetModel && modelOption?.type === "select" && probe.currentModel !== targetModel) {
       try {
-        ({ configOptions: options } = await connection.agent.request("session/set_config_option", {
-          sessionId: session.sessionId, configId: modelOption.id, value: targetModel,
-        }));
+        const res = await probe.connection.agent.request("session/set_config_option", {
+          sessionId: probe.sessionId, configId: modelOption.id, value: targetModel,
+        });
+        probe.currentOptions = res.configOptions as ProbeConfigOption[] | undefined;
+        probe.currentModel = extractChoice(probe.currentOptions, "model")?.default ?? targetModel;
       } catch (error) {
-        if (requestedModel) throw new HttpError(400, error instanceof Error ? error.message : String(error));
+        if (isInvalidParamError(error)) {
+          if (requestedModel) throw new HttpError(400, error instanceof Error ? error.message : String(error));
+          return { model: probe.initialModel, effort: extractChoice(probe.currentOptions, "thought_level") };
+        }
+        throw error;
       }
     }
-    return { model: initialModel, effort: values(options, "thought_level") };
-  } finally {
-    connection.close();
-    await terminate(child);
+    return { model: probe.initialModel, effort: extractChoice(probe.currentOptions, "thought_level") };
+  });
+  probe.tail = run.catch(() => {});
+  try {
+    const result = await run;
+    const ttl = probeIdleMs();
+    if (ttl <= 0) await closeProbe(probeKey, probe);
+    else {
+      clearTimeout(probe.idleTimer);
+      probe.idleTimer = setTimeout(() => { void closeProbe(probeKey, probe); }, ttl);
+      probe.idleTimer.unref?.();
+    }
+    return result;
+  } catch (error) {
+    if (error instanceof HttpError) {
+      const ttl = probeIdleMs();
+      if (ttl <= 0) await closeProbe(probeKey, probe);
+      else {
+        clearTimeout(probe.idleTimer);
+        probe.idleTimer = setTimeout(() => { void closeProbe(probeKey, probe); }, ttl);
+        probe.idleTimer.unref?.();
+      }
+      throw error;
+    }
+    await closeProbe(probeKey, probe);
+    if (attempt === 0) return fetchDescribe(profile, requestedModel, 1);
+    throw error;
   }
 }
 
@@ -131,12 +256,25 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
       return host.ask(method, method, params, requestSignal);
     });
   }
-  const connection = app.connect(ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout)));
+  const connection = app.connect(ndJsonStream(
+    Writable.toWeb(child.stdin),
+    Readable.toWeb(child.stdout) as unknown as ReadableStream<Uint8Array>,
+  ));
   child.once("close", host.disconnected);
+  let activeSessionId: string | undefined;
+  let inTurn = false;
+  let turnDone: Promise<void> | undefined;
+  let closing: Promise<void> | undefined;
   function close() {
-    connection.close();
-    child.stdin.end();
-    return terminate(child);
+    return closing ??= (async () => {
+      if (inTurn && activeSessionId) {
+        try { connection.agent.notify("session/cancel", { sessionId: activeSessionId }); } catch {}
+        if (turnDone) await Promise.race([turnDone, Bun.sleep(500)]);
+      }
+      connection.close();
+      child.stdin.end();
+      await terminate(child);
+    })();
   }
   signal.addEventListener("abort", () => void close(), { once: true });
   try {
@@ -149,12 +287,15 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
       ? { type: "http" as const, name, url, headers: [{ name: "Authorization", value: `Bearer ${token}` }] }
       : { name, command: process.execPath, args: [process.argv[1], "mcp", ...(name === "agent_room" ? [] : [name])],
         env: [{ name: "AGENT_ROOM_TOKEN", value: token }, { name: "AGENT_ROOM_PORT", value: new URL(mcpUrl).port }] });
-    let sessionId = attempt.session, options;
-    if (sessionId) {
+    let sessionId: string;
+    let options: ProbeConfigOption[] | null | undefined;
+    if (attempt.session) {
+      sessionId = attempt.session;
       ({ configOptions: options } = await agent.request("session/resume", { sessionId, cwd: attempt.cwd, mcpServers }));
     } else {
       ({ sessionId, configOptions: options } = await agent.request("session/new", { cwd: attempt.cwd, mcpServers }));
     }
+    activeSessionId = sessionId;
     host.bindSession(sessionId);
     // Harnesses name these options differently (AGY thought_level, OpenCode effort) but share the category.
     for (const [category, value] of [["model", attempt.model], ["thought_level", attempt.effort]] as const) {
@@ -166,13 +307,23 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
     }
     const current = (category: string) => (options?.find(o => o.category === category)?.currentValue ?? null) as string | null;
     host.settings(current("model"), current("thought_level"));
+    const resumable = !!info.agentCapabilities?.sessionCapabilities?.resume;
     return {
-      canDetach: !!info.agentCapabilities?.sessionCapabilities?.resume,
+      canDetach: resumable,
+      keepWarm: resumable,
       close,
       async turn(prompt) {
         text = "";
-        const { stopReason } = await agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
-        return { text, stopReason };
+        inTurn = true;
+        const done = Promise.withResolvers<void>();
+        turnDone = done.promise;
+        try {
+          const { stopReason } = await agent.request("session/prompt", { sessionId, prompt: [{ type: "text", text: prompt }] });
+          return { text, stopReason };
+        } finally {
+          inTurn = false;
+          done.resolve();
+        }
       },
     };
   } catch (error) {

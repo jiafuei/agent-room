@@ -94,9 +94,15 @@ export class SharedMcp {
     for (const { path, directory } of this.configEntries(projectDir)) {
       if (seen.has(path)) continue;
       seen.add(path);
-      const text = readFileSync(path, "utf8").trim();
-      // AGY creates an empty file when it has no configured servers.
-      const manifest: Manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
+      let manifest: Manifest;
+      try {
+        const text = readFileSync(path, "utf8").trim();
+        // AGY creates an empty file when it has no configured servers.
+        manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
+      } catch (error) {
+        console.error(`Ignoring unreadable MCP config ${path}: ${error instanceof Error ? error.message : error}`);
+        continue;
+      }
       const definitions = manifest.mcp?.servers ?? manifest.mcpServers;
       const local = projectDir ? manifest.projects?.[projectDir]?.mcpServers : undefined;
       for (const [name, definition] of Object.entries({ ...definitions, ...local })) {
