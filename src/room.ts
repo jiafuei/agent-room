@@ -90,8 +90,8 @@ export class Room {
     switch (name) {
       case "targets": {
         this.reloadProfiles();
-        const { target, query, full, all, refresh } = inputs.targets.parse(raw);
-        if (!target && query) throw new HttpError(400, "Specify a target to search its model IDs");
+        const { target, model: requestedModel, query, full, all, refresh } = inputs.targets.parse(raw);
+        if (!target && (query || requestedModel)) throw new HttpError(400, "Specify a target to inspect or search models");
         if (!target) {
           const targets = Object.entries(this.profiles).map(([name, p]) => ({ name, installed: installed(p.command) }));
           if (all) return targets;
@@ -101,7 +101,7 @@ export class Room {
         if (!profile) throw new HttpError(404, `Unknown target ${target}. Use targets to list installed names.`);
         const { command, args } = profile;
         if (!installed(command)) return { name: target, command, installed: false, message: `Launch command not found: ${command}` };
-        const { model, effort } = await describe(profile, refresh);
+        const { model, effort } = await describe(profile, requestedModel, refresh);
         const limit = 20;
         if (query) {
           const term = query.toLowerCase();
@@ -111,7 +111,7 @@ export class Room {
         const modelChoices = model && !full && model.values.length > limit
           ? { total: model.values.length, hint: `Search with query (CLI: targets ${target} --query <text>).` }
           : model;
-        return { name: target, command, args, available: {
+        return { name: target, command, args, ...(requestedModel ? { model: requestedModel } : {}), available: {
           model: model && { ...modelChoices, default: profile.model ?? model.default },
           effort: effort && { ...effort, default: profile.effort ?? effort.default },
         } };

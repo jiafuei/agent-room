@@ -798,23 +798,36 @@ function attemptStep(step: number) {
 // --- Dispatch dialog ----------------------------------------------------------------------
 
 const describe = new Map<string, Promise<any>>();
-async function loadChoices(target: string) {
+const targetModels = new Map<string, string[]>();
+let loadedChoice = "";
+async function loadChoices(target: string, model = "") {
   const form = $<HTMLFormElement>("dispatch-form");
-  if (!describe.has(target)) describe.set(target, api("/api/targets", { target, full: true }));
+  const targetSelect = form.elements.namedItem("target") as HTMLSelectElement;
+  const modelInput = form.elements.namedItem("model") as HTMLInputElement;
+  const effortInput = form.elements.namedItem("effort") as HTMLInputElement;
+  const key = JSON.stringify([target, model]);
+  loadedChoice = key;
+  if (!describe.has(key)) describe.set(key, api("/api/targets", model ? { target, model } : { target, full: true }));
   const note = $("dispatch-note");
-  note.textContent = `Loading ${target}'s models…`;
+  note.textContent = model ? `Loading effort options for ${model}…` : `Loading ${target}'s models…`;
   try {
-    const info = await describe.get(target);
-    if (form.target.value !== target) return;
+    const info = await describe.get(key);
+    if (targetSelect.value !== target || modelInput.value.trim() !== model) return;
     const models: string[] = info.available?.model?.values ?? [];
     const efforts: string[] = info.available?.effort?.values ?? [];
-    $("models").replaceChildren(...models.map(v => h("option", { value: v })));
+    if (!model) {
+      targetModels.set(target, models);
+      $("models").replaceChildren(...models.map(v => h("option", { value: v })));
+      modelInput.placeholder = info.available?.model?.default ?? "harness default";
+    }
     $("efforts").replaceChildren(...efforts.map(v => h("option", { value: v })));
-    (form.model as HTMLInputElement).placeholder = info.available?.model?.default ?? "harness default";
-    (form.effort as HTMLInputElement).placeholder = info.available?.effort?.default ?? "default";
-    note.textContent = models.length ? `${models.length} models · ${efforts.length ? efforts.join(", ") : "no effort setting"}` : "Model and effort are free text for this agent.";
+    effortInput.placeholder = info.available?.effort?.default ?? "default";
+    note.textContent = model
+      ? `${model} · ${efforts.length ? efforts.join(", ") : "no effort setting"}`
+      : models.length ? `${models.length} models · ${efforts.length ? efforts.join(", ") : "no effort setting"}` : "Model and effort are free text for this agent.";
   } catch (error) {
-    describe.delete(target);
+    describe.delete(key);
+    loadedChoice = "";
     note.textContent = `Couldn't load ${target}'s models: ${error instanceof Error ? error.message : error}`;
   }
 }
@@ -825,7 +838,7 @@ function openDispatch(prefill: { work?: string } = {}) {
   form.reset();
   form.work.value = w?.id ?? "";
   $("dispatch-title").textContent = w ? `Hand off · ${w.latest.goal.slice(0, 48)}` : "Dispatch work";
-  const select = form.target as HTMLSelectElement;
+  const select = form.elements.namedItem("target") as HTMLSelectElement;
   select.replaceChildren(...targets.map(name => h("option", { value: name }, name)));
   const preferred = w ? targets.find(name => name !== w.latest.target) : localStorage.getItem("ar:target");
   if (preferred && targets.includes(preferred)) select.value = preferred;
@@ -838,11 +851,32 @@ function openDispatch(prefill: { work?: string } = {}) {
   if (w) (form.querySelector(`input[name=permissions][value=${w.latest.permissions}]`) as HTMLInputElement).checked = true;
   dialog.showModal();
   (form.goal as HTMLTextAreaElement).focus();
+  loadedChoice = "";
   if (select.value) void loadChoices(select.value);
   else $("dispatch-note").textContent = "No installed targets. Run agent-room targets --all to see configured targets.";
 }
+function syncModelChoices(form: HTMLFormElement) {
+  const target = (form.elements.namedItem("target") as HTMLSelectElement).value;
+  const val = (form.elements.namedItem("model") as HTMLInputElement).value.trim();
+  if (!target) return;
+  if ((val === "" || targetModels.get(target)?.includes(val)) && JSON.stringify([target, val]) !== loadedChoice) {
+    void loadChoices(target, val);
+  }
+}
 $<HTMLFormElement>("dispatch-form").addEventListener("change", e => {
-  if ((e.target as HTMLElement).getAttribute("name") === "target") void loadChoices((e.target as HTMLSelectElement).value);
+  const form = e.currentTarget as HTMLFormElement;
+  const name = (e.target as HTMLElement).getAttribute("name");
+  if (name === "target") {
+    (form.elements.namedItem("model") as HTMLInputElement).value = "";
+    (form.elements.namedItem("effort") as HTMLInputElement).value = "";
+    loadedChoice = "";
+    void loadChoices((e.target as HTMLSelectElement).value);
+  } else if (name === "model") {
+    syncModelChoices(form);
+  }
+});
+$<HTMLFormElement>("dispatch-form").addEventListener("input", e => {
+  if ((e.target as HTMLElement).getAttribute("name") === "model") syncModelChoices(e.currentTarget as HTMLFormElement);
 });
 $<HTMLFormElement>("dispatch-form").addEventListener("submit", e => {
   e.preventDefault();

@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { Writable, Readable } from "node:stream";
 import { createInterface } from "node:readline";
 import { ClientApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
-import type { JsonAnswer, Worker, WorkerHost } from "./api.ts";
+import { HttpError, type JsonAnswer, type Worker, type WorkerHost } from "./api.ts";
 import type { Profile } from "./config.ts";
 
 // A read-only Claude worker gets only these built-in tools; Room refuses any other permission request.
@@ -31,7 +31,7 @@ async function terminate(child: ChildProcess, graceMs = 2000): Promise<void> {
   try { await closed; } finally { clearTimeout(kill); }
 }
 
-async function fetchDescribe(profile: Profile): Promise<{ model?: Choices; effort?: Choices }> {
+async function fetchDescribe(profile: Profile, requestedModel?: string): Promise<{ model?: Choices; effort?: Choices }> {
   if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
   const child = spawn(profile.command, profile.args, { cwd: tmpdir(), env: { ...process.env, ...profile.env },
@@ -40,26 +40,39 @@ async function fetchDescribe(profile: Profile): Promise<{ model?: Choices; effor
   try {
     await connection.agent.request("initialize", { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} });
     if (profile.authMethod) await connection.agent.request("authenticate", { methodId: profile.authMethod });
-    const { configOptions = [] } = await connection.agent.request("session/new", { cwd: tmpdir(), mcpServers: [] });
-    const values = (category: string) => {
-      const option = configOptions?.find(o => o.category === category);
+    const session = await connection.agent.request("session/new", { cwd: tmpdir(), mcpServers: [] });
+    let options = session.configOptions;
+    const values = (opts: typeof options, category: string) => {
+      const option = opts?.find(o => o.category === category);
       return option?.type === "select" ? { default: option.currentValue,
         values: option.options.flatMap(o => "options" in o ? o.options : [o]).map(o => o.value) } : undefined;
     };
-    return { model: values("model"), effort: values("thought_level") };
+    const initialModel = values(options, "model");
+    const targetModel = requestedModel ?? profile.model;
+    const modelOption = options?.find(o => o.category === "model");
+    if (targetModel && modelOption?.type === "select" && modelOption.currentValue !== targetModel) {
+      try {
+        ({ configOptions: options } = await connection.agent.request("session/set_config_option", {
+          sessionId: session.sessionId, configId: modelOption.id, value: targetModel,
+        }));
+      } catch (error) {
+        if (requestedModel) throw new HttpError(400, error instanceof Error ? error.message : String(error));
+      }
+    }
+    return { model: initialModel, effort: values(options, "thought_level") };
   } finally {
     connection.close();
     await terminate(child);
   }
 }
 
-// Starts a throwaway session to read the harness's model and effort choices, cached per profile.
-export function describe(profile: Profile, refresh = false): Promise<{ model?: Choices; effort?: Choices }> {
-  if (profile.driver === "claude") return fetchDescribe(profile);
-  const key = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env]);
+// Starts a throwaway session to read the harness's model and effort choices, cached per profile and model.
+export function describe(profile: Profile, model?: string, refresh = false): Promise<{ model?: Choices; effort?: Choices }> {
+  if (profile.driver === "claude") return fetchDescribe(profile, model);
+  const key = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env, model ?? profile.model ?? null]);
   const cached = !refresh ? describeCache.get(key) : undefined;
   if (cached && cached.expires > Date.now()) return cached.promise;
-  const promise = fetchDescribe(profile).catch(error => {
+  const promise = fetchDescribe(profile, model).catch(error => {
     if (describeCache.get(key)?.promise === promise) describeCache.delete(key);
     throw error;
   });

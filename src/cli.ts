@@ -23,7 +23,7 @@ const help = `Agent Room · local cross-harness dispatch
   agent-room mcps [SERVER] [--room ID]     List shared servers or inspect one's catalog
   agent-room share FILE                    Share all servers in another MCP config
   agent-room board [--print]               Open the local board (or print its URL)
-  agent-room targets [--all | TARGET [--query TEXT] [--refresh]]  List installed targets, inspect a target or search model IDs
+  agent-room targets [--all | TARGET [--model ID] [--query TEXT] [--refresh]]  List installed targets, inspect a target or search model IDs
   agent-room dispatch TARGET GOAL [--cwd DIR] [--model ID] [--effort LEVEL] [--read-only | --allow-all]
                      [--mcp NAME ...] [--work ID] [--room ID] [--key KEY]
   agent-room inbox [MAILBOX]               Recent work or mailbox entries
@@ -220,7 +220,7 @@ async function main(argv: string[]) {
     case "context": op = "context"; input = { room: address }; break;
     case "mcps": op = "mcp_list"; input = { server: address, room: values.room }; break;
     case "share": op = "mcp_share"; input = { file: resolve(required(address, "MCP config file")) }; break;
-    case "targets": op = "targets"; input = { target: address, query: values.query, all: values.all, refresh: values.refresh }; break;
+    case "targets": op = "targets"; input = { target: address, model: values.model, query: values.query, all: values.all, refresh: values.refresh }; break;
     case "dispatch": {
       const receipt = await remote("/api/dispatch", { target: required(address, "target"), goal: required(text, "goal"),
         cwd: values.cwd || !values.work ? resolve(values.cwd ?? ".") : undefined,

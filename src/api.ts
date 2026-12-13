@@ -12,6 +12,7 @@ export const inputs = {
   targets: z.object({
     all: z.boolean().optional().describe("List all configured targets with installation status."),
     target: id.optional().describe("Target profile to inspect."),
+    model: id.optional().describe("Inspect effort choices for this model ID instead of the default model. Requires target."),
     query: id.optional().describe("Case-insensitive substring of a model ID. Requires target."),
     full: z.boolean().optional().describe("Return the complete model list instead of a summary."),
     refresh: z.boolean().optional().describe("Bypass cached target model/effort discovery."),
@@ -26,7 +27,7 @@ export const inputs = {
     target: id, goal: id,
     cwd: id.optional().describe("Absolute project directory. Required for the first dispatch; workers and handoffs reuse the requester's."),
     model: id.optional().describe("Harness model ID. Defaults to the target profile's model, then the harness default. targets with a target lists valid values."),
-    effort: id.optional().describe("Harness reasoning effort, for example low, medium or high. targets with a target lists valid values."),
+    effort: id.optional().describe("Harness reasoning effort, for example low, medium or high. Effort choices can vary by model; use targets with target and model to check valid values."),
     permissions: z.enum(["ask", "read_only", "allow_all"]).optional().describe("ask sends permission requests to the requester; read_only refuses edits and commands; allow_all approves everything. Inherited from the requester."),
     mcps: z.array(id).optional().describe("Shared MCP servers to connect to the worker. Inherited from the requester."),
     room, work: id.optional(), parent: id.optional(),
@@ -51,7 +52,7 @@ export const inputs = {
 export type Operation = keyof typeof inputs;
 export type Input<K extends Operation> = z.infer<(typeof inputs)[K]>;
 export const descriptions: Record<Operation, string> = {
-  targets: "List installed target names. Set all to include missing targets. Name a target for launch details, defaults and effort values; use query to find model IDs.",
+  targets: "List installed target names. Set all to include missing targets. Name a target for launch details, defaults and effort values; pass model to inspect effort values for a specific model, or query to find model IDs.",
   context: "Get this chat's room ID, or pass a room ID to join it. Clients without a chat identity must pass the returned room on subsequent calls.",
   mcp_list: "List shared MCP servers, or give a server name to discover its tools, prompts, resources and URI templates.",
   mcp_share: "Publish all servers from another local MCP configuration to every connected agent. Use from the originating chat.",

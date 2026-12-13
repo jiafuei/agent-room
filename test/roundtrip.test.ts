@@ -464,3 +464,37 @@ test("concurrent workers stay isolated across rooms, MCP grants, API ops, and ch
   assert.notEqual(otherState.attempt.state, "cancelled");
   await call("cancel", { attempt: other.attempt });
 }, 30000);
+
+test("targets discovers model-specific effort choices and applies profile default model", async () => {
+  const { call, env } = await startRoom();
+  const home = env.AGENT_ROOM_HOME!;
+
+  const initial = await call("targets", { target: "fixture" });
+  assert.equal(initial.available.model.default, "fast");
+  assert.deepEqual(initial.available.effort.values, ["low", "high"]);
+
+  const reasoning = await call("targets", { target: "fixture", model: "reasoning" });
+  assert.equal(reasoning.model, "reasoning");
+  assert.equal(reasoning.available.model.default, "fast");
+  assert.deepEqual(reasoning.available.effort.values, ["low", "medium", "high", "max"]);
+
+  const plain = await call("targets", { target: "fixture", model: "plain" });
+  assert.equal(plain.model, "plain");
+  assert.equal(plain.available.effort, undefined);
+
+  await call("targets", { target: "fixture", model: "unknown" }, 400);
+  await call("targets", { model: "reasoning" }, 400);
+
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")], model: "reasoning" },
+  }));
+  const profileDefault = await call("targets", { target: "fixture" });
+  assert.equal(profileDefault.available.model.default, "reasoning");
+  assert.deepEqual(profileDefault.available.effort.values, ["low", "medium", "high", "max"]);
+
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")], model: "missing" },
+  }));
+  const staleProfileDefault = await call("targets", { target: "fixture" });
+  assert.deepEqual(staleProfileDefault.available.effort.values, ["low", "high"]);
+}, 30000);

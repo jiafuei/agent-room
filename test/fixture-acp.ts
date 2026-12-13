@@ -6,6 +6,26 @@ let room: { url: string; headers: { name: string; value: string }[] };
 let servers: (typeof room & { name: string })[];
 let cwd: string;
 let permission: ReturnType<typeof Promise.withResolvers<string>>;
+const modelEfforts: Record<string, { default: string; values: string[] } | undefined> = {
+  fast: { default: "high", values: ["low", "high"] },
+  reasoning: { default: "medium", values: ["low", "medium", "high", "max"] },
+  plain: undefined,
+};
+let currentModel = "fast";
+let currentEffort: string | undefined = modelEfforts.fast?.default;
+function configOptions() {
+  const effort = modelEfforts[currentModel];
+  return [
+    {
+      id: "model", name: "Model", category: "model", type: "select", currentValue: currentModel,
+      options: Object.keys(modelEfforts).map(value => ({ value, name: value })),
+    },
+    ...(effort ? [{
+      id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: currentEffort ?? effort.default,
+      options: effort.values.map(value => ({ value, name: value })),
+    }] : []),
+  ];
+}
 function send(message: object) { process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n"); }
 async function tool(name: string, args: object) {
   const response = await fetch(room.url, {
@@ -28,7 +48,25 @@ rl.on("line", async line => {
     agentCapabilities: { mcpCapabilities: { http: true }, sessionCapabilities: { resume: {} } } } });
   if (method === "session/new" || method === "session/resume") {
     servers = params.mcpServers; [room] = servers; cwd = params.cwd;
-    send({ id, result: method === "session/new" ? { sessionId: "fixture-session" } : {} });
+    send({ id, result: method === "session/new" ? { sessionId: "fixture-session", configOptions: configOptions() } : { configOptions: configOptions() } });
+  }
+  if (method === "session/set_config_option") {
+    if (params.configId === "model") {
+      if (!Object.hasOwn(modelEfforts, params.value)) {
+        send({ id, error: { code: -32602, message: `Unknown model: ${params.value}` } });
+        return;
+      }
+      currentModel = params.value;
+      currentEffort = modelEfforts[currentModel]?.default;
+    } else if (params.configId === "effort") {
+      const effort = modelEfforts[currentModel];
+      if (!effort || !effort.values.includes(params.value)) {
+        send({ id, error: { code: -32602, message: `Unknown effort: ${params.value}` } });
+        return;
+      }
+      currentEffort = params.value;
+    }
+    send({ id, result: { configOptions: configOptions() } });
   }
   if (method === "session/prompt") {
     try {
