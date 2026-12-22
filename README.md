@@ -88,7 +88,7 @@ Room reads the user MCP configurations for OpenCode, AGY, Claude Code, Claude De
 
 Every room sees the same server names, but **each room has its own live MCP connections**. In OpenCode, ask **“Use Room's browser to fill in the draft. Then ask AGY to read it back without reloading the page.”** OpenCode's first `mcp_call` opens a connection for that chat's room. AGY shares it when the dispatch includes that server in `mcps`. Starting the same task in an unrelated chat opens a separate connection. Managed workers get the original MCP tool names; existing chats can use `mcp_list` and `mcp_call`.
 
-To bring another chat into the same room, ask the first chat for its `context` or copy `room` from the dispatch receipt. Then ask the second chat to join that room ID. OpenCode identifies the chat on each tool call. Claude Code's stdio integration uses the session ID supplied when it starts the MCP process. If an app supplies no chat ID, the agent must pass the returned `room` on subsequent calls and dispatches. Two chats never share a room just because they use the same MCP transport.
+To bring another chat into the same room, ask the first chat for its `context` or copy `room` from the dispatch receipt. Then ask the second chat to join that room ID with `context`. OpenCode identifies the chat on each tool call. Claude Code's stdio integration uses the session ID supplied when it starts the MCP process. For other stdio MCP hosts (such as AGY, Cursor, or Claude Desktop), calling `context` pins the allocated or joined `room` for that stdio connection automatically; HTTP clients without a chat identity can pass the returned `room` explicitly on subsequent calls. Two chats never share a room just because they use the same MCP transport.
 
 In a terminal, each top-level `dispatch` starts a new room unless you pass `--room <id>` or hand off existing `--work`. To get a room ID before dispatch, run `./src/cli.ts context`.
 
@@ -98,7 +98,7 @@ Room separates connections, not external data. Two rooms can still edit the same
 
 - **In OpenCode** (supports automatic `wake` back into the originating chat):
   > Use Agent Room to ask AGY how to run the tests in `/path/to/your-project`. Bring the answer back to this chat when it's ready.
-- **In Claude Code or Claude Desktop** (no automatic wake into the originating chat): ask it to use `dispatch`, which waits up to 30 seconds for the answer. If the agent is still working, call `wait` with the returned `work` ID and `after` cursor. If you close the chat early, the answer stays saved in the room.
+- **In Claude Code, AGY, Cursor, or Claude Desktop** (no automatic wake into the originating chat): ask it to use `dispatch` (add `worktree: true` to isolate parallel edits in a Git worktree), which waits up to 30 seconds for the answer. If the worker is still running, `wait` returns live progress (active tool call, plan step, and elapsed/idle age); for multi-turn dialogue, pass `timeout_ms: 30000` on `post`, `answer`, or `resume` to send and wait in a single MCP call. If you close the chat early, the answer stays saved in the room.
 
 ---
 
@@ -121,11 +121,12 @@ Agent Room runs workers on your workstation. See the [design document](docs/desi
 
 Run `/path/to/agent-room/src/cli.ts --help` for the full command list (or see [`src/cli.ts`](src/cli.ts)):
 
-- **Handoff to another agent:** `dispatch claude 'Review that finding.' --work <work-id>` keeps the original requester, mailbox, shared MCPs, and workspace, and inlines a bounded summary of the prior attempt's output (including for `mcp: "none"` targets).
-- **Follow-up message or unsubmitted promotion:** `post <attempt-id> 'Check Windows line endings too.'` sends another turn to an active, idle or submitted worker. If a worker ends its turn in `idle` without calling `submit`, `accept <attempt-id>` promotes its reply to `submitted`.
-- **Answer prompts:** `answer <input-id> <option-id>` for permissions (append `: <note>`, e.g. `"deny: use test db"`, to steer a rejected call), or pass a quoted JSON object for forms (`join <attempt-id>` also prompts inline on a TTY).
-- **Archive finished work:** `archive <work-id>` and `unarchive <work-id>` hide or restore work trees on the board.
-- **Model and effort:** `--model <id>` and `--effort <level>` take the harness's own values. `targets opencode` shows defaults and effort choices (use `targets opencode --model <id>` or MCP `{"target":"opencode","model":"<id>"}` to inspect model-specific effort choices). It lists model IDs if there are 20 or fewer; otherwise it shows the count. Search with `targets opencode --query opus` (MCP: `{"target":"opencode","query":"opus"}`). Search ignores case and returns up to 20 matching IDs. Without the flags, the attempt uses the profile's `model` and `effort`, then the harness default. The attempt records the model and effort the session actually used. ACP harnesses that don't offer the setting fail the attempt.
+- **Isolated Git worktrees:** `--worktree` (MCP: `{"worktree":true}`) runs the task—and any later handoffs on that `work`—in a detached Git worktree seeded with `HEAD` plus uncommitted and untracked files, keeping your live checkout untouched and reporting modified files on `submit`.
+- **Handoff to another agent:** `dispatch claude 'Review that finding.' --work <work-id>` keeps the original requester, mailbox, shared MCPs, and workspace (or isolated worktree), and inlines a bounded summary of the prior attempt's output (including for `mcp: "none"` targets).
+- **Follow-up message or unsubmitted promotion:** `post <attempt-or-work-id> 'Check Windows line endings too.' [--timeout 30000]` sends another turn to an active, idle or submitted worker (`work:` routes to its latest attempt; MCP callers can also attach workspace `files`). If a worker ends its turn in `idle` without calling `submit`, `accept <attempt-id>` promotes its reply to `submitted`.
+- **Answer prompts:** `answer <input-id> <option-id> [--timeout 30000]` for permissions (append `: <note>`, e.g. `"deny: use test db"`, to steer a rejected call; Claude workers also offer `allow_tool` and `allow_all` for attempt-scoped approval memory), or pass a quoted JSON object for forms (`join <attempt-id>` also prompts inline on a TTY).
+- **Archive finished work:** `archive <work-id> [--cleanup-worktree]` and `unarchive <work-id>` hide or restore work trees on the board (and optionally remove finished Git worktrees).
+- **Model, effort, and capabilities:** `targets --details` (MCP: `{"details":true}`) returns capability summaries (driver, MCP callback mode, strict vs. commands-only read-only enforcement, and default model/effort) across all installed targets in one call without spawning probes. `--model <id>` and `--effort <level>` take the harness's own values. `targets opencode` shows defaults and effort choices (use `targets opencode --model <id>` or MCP `{"target":"opencode","model":"<id>"}` to inspect model-specific effort choices). It lists model IDs if there are 20 or fewer; otherwise it shows the count. Search with `targets opencode --query opus` (MCP: `{"target":"opencode","query":"opus"}`). Search ignores case and returns up to 20 matching IDs. Without the flags, the attempt uses the profile's `model` and `effort`, then the harness default. The attempt records the model and effort the session actually used. ACP harnesses that don't offer the setting fail the attempt.
 - **Permissions:** `--read-only` approves reads and searches and refuses edits and commands without asking. Claude and OpenCode are fully read-only; AGY can still edit files without asking. `--allow-all` approves every request. Without either, each request goes to you. Workers' calls to Agent Room's own tools are always approved.
 - **Permission history:** `read` hides permission requests and approvals; add `--permissions` to include them.
 - **Retry / interrupt control:** `--key <name>` deduplicates repeated dispatches from the same caller; `cancel <attempt-id>` stops a worker; `resume <attempt-id> '<prompt>'` reconnects an interrupted session if the harness supports resume.
@@ -136,16 +137,16 @@ Run `/path/to/agent-room/src/cli.ts --help` for the full command list (or see [`
 
 | MCP tool | Purpose |
 | --- | --- |
-| `targets` | List installed target names. Use `{"all":true}` (CLI: `targets --all`) for all configured targets and their installation status. With `target`, inspect defaults and effort choices. Add `model` for model-specific effort values, or `query` to find model IDs. |
-| `context` | Get the current room ID or join a room by passing `room`. |
+| `targets` | List installed target names, pass `{"details":true}` (CLI: `--details`) for 1-call capability summaries without probing, or `{"all":true}` (`--all`) to include missing targets. With `target`, inspect capabilities, defaults and effort choices (`model` for model-specific efforts, `query` to search model IDs). |
+| `context` | Get the current room ID or join a room by passing `room` (automatically persists for the lifetime of anonymous stdio MCP connections). |
 | `mcp_list`, `mcp_share` | List shared servers, inspect one server's tools, prompts and resources, or publish another config from an originating chat. |
 | `mcp_call`, `mcp_read`, `mcp_prompt` | Call a tool, read a resource by URI, or get a named prompt on the shared connection. |
-| `dispatch` | Start work (or a new attempt on existing `--work`). Top-level MCP calls require an absolute `cwd`. Optional `model`, `effort`, `permissions` and `mcps`. |
-| `read`, `wait` | Read entries by ID/address (up to 100 entries + cursor), or wait for the next notice on a single `work` or across parallel `works: [{ work, after }]`. `dispatch` already waits up to `timeout_ms` (30 s by default, 0 to return at once), so call `wait` only if it returns without an `entry`. |
-| `post` | Post to a room or mailbox, or send a follow-up turn to an attempt. |
-| `ask`, `answer` | Ask the requester a question from a worker; return a choice, text, form values, or `{ option, note }` on permission decisions. |
+| `dispatch` | Start work (or a new attempt on existing `--work`), optionally isolated in a Git `worktree`. Top-level MCP calls require an absolute `cwd`. Optional `model`, `effort`, `permissions` and `mcps`. |
+| `read`, `wait` | Read entries, live `progress`, or inline UTF-8 text / multimodal MCP image blocks for `artifact:…` (`offset`, `max_bytes`); or wait on a single `work` or parallel `works: [{ work, after }]` (timeouts include live worker `progress`). |
+| `post` | Post to a room or mailbox, or send a follow-up turn (with optional `files` and single-call `timeout_ms`) to an `attempt:…` or `work:…`. |
+| `ask`, `answer` | Ask the requester a question from a worker; return a choice, text, form values, or `{ option, note }` on permissions (supports single-call `timeout_ms`). |
 | `submit` | Publish a worker's final answer and optional attached workspace files (owners/board can also pass `attempt` to promote an `idle` unsubmitted turn). |
-| `cancel`, `resume`, `archive` | Cancel a worker, resume an interrupted session with a new prompt, or archive/unarchive a work tree on the board. |
+| `cancel`, `resume`, `archive` | Cancel a worker, resume an interrupted session (supports `timeout_ms`), or archive/unarchive a work tree (with optional `cleanup_worktree`). |
 
 Managed workers see only `targets`, `dispatch`, `read`, `wait`, `post`, `ask`, `answer`, `submit` and `cancel`. They get shared MCP servers as native tools when the dispatch lists them in `mcps`.
 
