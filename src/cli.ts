@@ -24,21 +24,21 @@ const help = `Agent Room · local cross-harness dispatch
   agent-room mcps [SERVER] [--room ID] [--json]         List shared servers or inspect one's catalog
   agent-room share FILE [--json]           Share all servers in another MCP config
   agent-room board [--cwd DIR] [--print] [--no-open] [--json]  Open the local board (or print its URL)
-  agent-room targets [--all | TARGET [--model ID] [--query TEXT] [--refresh]] [--json]
+  agent-room targets [--details] [--all | TARGET [--model ID] [--query TEXT] [--refresh]] [--json]
                                            List installed targets, inspect a target or search model IDs
-  agent-room dispatch TARGET GOAL [--cwd DIR] [--model ID] [--effort LEVEL] [--read-only | --allow-all]
+  agent-room dispatch TARGET GOAL [--cwd DIR] [--worktree] [--model ID] [--effort LEVEL] [--read-only | --allow-all]
                      [--mcp NAME ...] [--work ID] [--room ID] [--key KEY] [--no-live] [--no-prompt] [--json]
   agent-room inbox [MAILBOX] [--after N] [--json]       Recent work or mailbox entries
   agent-room read ADDRESS [--after N] [--permissions] [--json]  Work, attempt, room, mailbox or artifact
   agent-room wait WORK [WORK ...] [--after N] [--timeout MS] [--json]
   agent-room join ATTEMPT [--no-prompt]    Follow live output, answer prompts and track state (Ctrl-C detaches)
-  agent-room answer INPUT JSON|CHOICE      Answer a form/question, or permission option ID (optional ": note")
+  agent-room answer INPUT JSON|CHOICE [--timeout MS] [--json]  Answer a form/question, or permission option ID (optional ": note")
   agent-room accept ATTEMPT [TEXT] [--json]  Promote an idle unsubmitted reply to submitted
-  agent-room archive WORK [--json]         Archive a work tree on the board
+  agent-room archive WORK [--cleanup-worktree] [--json]  Archive a work tree on the board
   agent-room unarchive WORK [--json]       Unarchive a work tree on the board
-  agent-room post ADDRESS MESSAGE [--json] Publish a note or continue a worker
+  agent-room post ADDRESS MESSAGE [--timeout MS] [--json]  Publish a note or continue a worker
   agent-room cancel ATTEMPT [--json]
-  agent-room resume ATTEMPT PROMPT [--json]  Reconnect to an interrupted harness session
+  agent-room resume ATTEMPT PROMPT [--timeout MS] [--json]  Reconnect to an interrupted harness session
   agent-room call OPERATION JSON           Use the full room tool contract
 
 Clients and MCP frontends auto-start the background daemon when needed.
@@ -635,6 +635,75 @@ async function joinAttempt(id: string, opts: { noPrompt: boolean }) {
   }
 }
 
+function isProgressSnapshot(value: unknown): value is Record<string, any> {
+  return Boolean(
+    value && typeof value === "object" && !Array.isArray(value) &&
+    ("tool_calls" in value || "attempt" in value || "last_tool" in value || "plan" in value || "last_output" in value),
+  );
+}
+
+function formatProgressSummary(progress: Record<string, any>): string {
+  const parts: string[] = [];
+  if (typeof progress.tool_calls === "number") {
+    parts.push(`${progress.tool_calls} ${progress.tool_calls === 1 ? "tool" : "tools"}`);
+  }
+  if (progress.last_tool && typeof progress.last_tool === "object") {
+    const name = typeof progress.last_tool.name === "string" ? progress.last_tool.name.trim() : "";
+    const title = typeof progress.last_tool.title === "string" ? progress.last_tool.title.trim() : "";
+    const label = name && title && title !== name && !title.startsWith(name) ? `${name}: ${title}` : (title || name);
+    const status = typeof progress.last_tool.status === "string" && progress.last_tool.status
+      ? ` (${progress.last_tool.status})` : "";
+    if (label) parts.push(`last: ${label}${status}`);
+  }
+  if (progress.plan && typeof progress.plan === "object" && typeof progress.plan.total === "number") {
+    const completed = typeof progress.plan.completed === "number" ? progress.plan.completed : 0;
+    const current = typeof progress.plan.current === "string" && progress.plan.current.trim()
+      ? `: ${progress.plan.current.trim()}` : "";
+    parts.push(`plan ${completed}/${progress.plan.total}${current}`);
+  }
+  if (typeof progress.last_output === "string" && progress.last_output.trim()) {
+    const compact = progress.last_output.replace(/\s+/g, " ").trim();
+    parts.push(`output: ${compact.length > 80 ? `${compact.slice(0, 80)}…` : compact}`);
+  }
+  if (!parts.length && typeof progress.state === "string") parts.push(progress.state);
+  return parts.join(" · ");
+}
+
+function appendProgressLines(lines: string[], progress: unknown) {
+  if (!progress || typeof progress !== "object") return;
+  if (isProgressSnapshot(progress)) {
+    const summary = formatProgressSummary(progress);
+    if (summary) lines.push(`  progress: ${summary}`);
+    return;
+  }
+  for (const [work, item] of Object.entries(progress as Record<string, unknown>)) {
+    if (!isProgressSnapshot(item)) continue;
+    const summary = formatProgressSummary(item);
+    if (summary) lines.push(`  progress (${work}): ${summary}`);
+  }
+}
+
+function formatWaitedFollowup(base: string, result: any): string {
+  if (!result?.timeout && !result?.entry) return base;
+  const lines = [base];
+  if (result.timeout) {
+    lines.push(result.work
+      ? `[timeout] ${result.work} (${result.state}) · after ${result.after}`
+      : "[timeout]");
+    appendProgressLines(lines, result.progress);
+    return lines.join("\n");
+  }
+  const e = result.entry as Entry;
+  lines.push(`[${e.kind}] ${result.work ?? e.work} (${result.state ?? e.kind}) · after ${result.after ?? e.cursor}`);
+  if (e.text) lines.push(e.text);
+  if (e.kind === "needs_input" && typeof e.data?.interaction === "string") {
+    lines.push(`  interaction: ${e.data.interaction}`);
+  }
+  for (const f of e.data?.artifacts ?? []) lines.push(`  artifact: ${f.filename} (${f.id})`);
+  appendProgressLines(lines, result.progress);
+  return lines.join("\n");
+}
+
 function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): string {
   switch (cmd) {
     case "context":
@@ -649,11 +718,11 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
     case "cancel":
       return `[${result.state}] ${result.attempt}`;
     case "resume":
-      return `[resumed] ${result.attempt} · ${result.work} (after ${result.after})`;
+      return formatWaitedFollowup(`[resumed] ${result.attempt ?? fallbackAddress} · ${result.work} (after ${result.after})`, result);
     case "post":
-      return `[posted] -> ${result.recipient} (cursor ${result.cursor})`;
+      return formatWaitedFollowup(`[posted] -> ${result.recipient ?? fallbackAddress} (cursor ${result.cursor})`, result);
     case "answer":
-      return `[answered] ${result.data?.interaction ?? fallbackAddress}`;
+      return formatWaitedFollowup(`[answered] ${result.data?.interaction ?? fallbackAddress}`, result);
     case "share":
       return Array.isArray(result)
         ? (result.length ? `Shared MCP servers: ${result.join(", ")}` : "No shared MCP servers found.")
@@ -673,7 +742,24 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
       if (Array.isArray(result)) {
         if (!result.length) return "No installed targets.";
         if (typeof result[0] === "string") return result.join("\n");
-        return result.map((t: { name: string; installed: boolean }) => `${t.installed ? "✓" : "✗"} ${t.name}`).join("\n");
+        return result.map((t: {
+          name: string;
+          installed?: boolean;
+          driver?: string;
+          mcp?: string;
+          readOnly?: string;
+          defaultModel?: string | null;
+          defaultEffort?: string | null;
+        }) => {
+          const mark = t.installed === false ? "✗" : "✓";
+          const meta: string[] = [];
+          if (t.driver) meta.push(`driver=${t.driver}`);
+          if (t.mcp) meta.push(`mcp=${t.mcp}`);
+          if (t.readOnly) meta.push(`read-only=${t.readOnly}`);
+          if (t.defaultModel) meta.push(`model=${t.defaultModel}`);
+          if (t.defaultEffort) meta.push(`effort=${t.defaultEffort}`);
+          return meta.length ? `${mark} ${t.name} (${meta.join(", ")})` : `${mark} ${t.name}`;
+        }).join("\n");
       }
       if (Array.isArray(result.models)) {
         const header = result.total ? `Matches (${result.models.length} of ${result.total}):` : `Matches (${result.models.length}):`;
@@ -681,6 +767,15 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
       }
       if (result.installed === false) return `${result.name}: not installed (${result.message})`;
       const lines = [`${result.name} (${[result.command, ...(result.args ?? [])].join(" ")})`];
+      if (result.capabilities && typeof result.capabilities === "object") {
+        const cap = result.capabilities as { driver?: string; mcp?: string; readOnly?: string };
+        const capParts = [
+          cap.driver && `driver=${cap.driver}`,
+          cap.mcp && `mcp=${cap.mcp}`,
+          cap.readOnly && `read-only=${cap.readOnly}`,
+        ].filter(Boolean);
+        if (capParts.length) lines.push(`  capabilities: ${capParts.join(", ")}`);
+      }
       const model = result.available?.model;
       if (model) {
         const vals = Array.isArray(model.values) ? model.values.join(", ") : model.hint;
@@ -701,7 +796,19 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
           `[${r.state}] ${r.work} (${r.id}) · ${r.target} — ${r.goal}`).join("\n");
       }
       if (typeof result.path === "string" && typeof result.filename === "string") {
-        return `${result.filename} (${result.id}) · ${result.size} bytes\n  path: ${result.path}`;
+        const artLines = [`${result.filename} (${result.id}) · ${result.size} bytes`, `  path: ${result.path}`];
+        if (typeof result.text === "string") {
+          if (result.text.length > 0) {
+            artLines.push("", result.text.endsWith("\n") ? result.text.slice(0, -1) : result.text);
+          }
+          if (result.truncated) {
+            const detail = typeof result.next_offset === "number"
+              ? `: ${result.bytes_read ?? result.next_offset} of ${result.size} bytes shown, next_offset=${result.next_offset}`
+              : "";
+            artLines.push(`  … [truncated${detail}]`);
+          }
+        }
+        return artLines.join("\n");
       }
       const lines: string[] = [];
       if (result.attempt) {
@@ -711,6 +818,7 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
       } else if (result.address) {
         lines.push(`Address: ${result.address}`);
       }
+      appendProgressLines(lines, result.progress);
       for (const e of result.entries as Entry[]) {
         lines.push(`[#${e.cursor} ${e.kind}] ${e.text}`);
         for (const f of e.data.artifacts ?? []) lines.push(`  artifact: ${f.filename} (${f.id})`);
@@ -720,13 +828,17 @@ function formatTtyResult(cmd: string, result: any, fallbackAddress?: string): st
     }
     case "wait": {
       if (result.timeout) {
+        const lines: string[] = [];
         if (result.states) {
           const summary = Object.entries(result.states)
             .map(([w, s]) => `${w}=${String(s)} (after ${result.cursors?.[w] ?? 0})`)
             .join(", ");
-          return `[timeout] ${summary}`;
+          lines.push(`[timeout] ${summary}`);
+        } else {
+          lines.push(`[timeout] ${result.work} (${result.state}) · after ${result.after}`);
         }
-        return `[timeout] ${result.work} (${result.state}) · after ${result.after}`;
+        appendProgressLines(lines, result.progress);
+        return lines.join("\n");
       }
       if (result.entry) {
         const e = result.entry as Entry;
@@ -824,15 +936,27 @@ async function main(argv: string[]) {
       return;
     }
     // Stdio workers (mcp: "stdio" profiles) receive their attempt token in the environment.
-    serveStdio(ctx => makeMcp(ctx, (op, input, options) => remote(`/api/${op}`, input, { ...options, room }),
-      process.env.AGENT_ROOM_TOKEN ? "acp" : undefined));
+    let joinedRoom: string | undefined = room;
+    serveStdio(ctx => makeMcp(ctx, async (op, input, options) => {
+      const hasIdentity = Boolean(options.session || process.env.CLAUDE_CODE_SESSION_ID || process.env.AGENT_ROOM_TOKEN);
+      const explicitRoom = input && typeof input === "object" && "room" in input && typeof (input as { room?: unknown }).room === "string"
+        ? (input as { room: string }).room
+        : undefined;
+      const effectiveRoom = hasIdentity ? room : (room ?? (explicitRoom ? undefined : joinedRoom));
+      const res = await remote(`/api/${op}`, input, { ...options, room: effectiveRoom });
+      if (!hasIdentity && !room && op === "context" && res && typeof res === "object" && typeof (res as { room?: unknown }).room === "string") {
+        joinedRoom = (res as { room: string }).room;
+      }
+      return res;
+    }, process.env.AGENT_ROOM_TOKEN ? "acp" : undefined));
     return;
   }
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
     cwd: { type: "string" }, room: { type: "string" }, work: { type: "string" }, key: { type: "string" },
+    worktree: { type: "boolean" }, "cleanup-worktree": { type: "boolean" },
     model: { type: "string" }, effort: { type: "string" }, "allow-all": { type: "boolean" }, "read-only": { type: "boolean" },
     mcp: { type: "string", multiple: true },
-    query: { type: "string" }, all: { type: "boolean" }, refresh: { type: "boolean" },
+    query: { type: "string" }, all: { type: "boolean" }, details: { type: "boolean" }, refresh: { type: "boolean" },
     permissions: { type: "boolean" }, after: { type: "string" }, timeout: { type: "string" },
     json: { type: "boolean" }, "no-live": { type: "boolean" }, "no-prompt": { type: "boolean" },
   } });
@@ -849,13 +973,14 @@ async function main(argv: string[]) {
     case "context": op = "context"; input = { room: address }; break;
     case "mcps": op = "mcp_list"; input = { server: address, room: values.room }; break;
     case "share": op = "mcp_share"; input = { file: resolve(required(address, "MCP config file")) }; break;
-    case "targets": op = "targets"; input = { target: address, model: values.model, query: values.query, all: values.all, refresh: values.refresh }; break;
+    case "targets": op = "targets"; input = { target: address, model: values.model, query: values.query, all: values.all, details: values.details, refresh: values.refresh }; break;
     case "dispatch": {
       const target = required(address, "target");
       const receipt = await remote("/api/dispatch", {
         target,
         goal: required(text, "goal"),
         cwd: values.cwd || !values.work ? resolve(values.cwd ?? ".") : undefined,
+        ...(values.worktree ? { worktree: true } : {}),
         model: values.model,
         effort: values.effort,
         mcps: values.mcp,
@@ -907,7 +1032,9 @@ async function main(argv: string[]) {
     }
     case "archive":
     case "unarchive": {
-      emit(await remote("/api/archive", { work: required(address, "work ID"), archived: cmd === "archive" }));
+      const archivePayload: Record<string, unknown> = { work: required(address, "work ID"), archived: cmd === "archive" };
+      if (cmd === "archive" && values["cleanup-worktree"]) archivePayload.cleanup_worktree = true;
+      emit(await remote("/api/archive", archivePayload));
       return;
     }
     case "accept": {
@@ -922,15 +1049,35 @@ async function main(argv: string[]) {
       emit(await remote("/api/submit", { attempt, text: resolvedText }));
       return;
     }
-    case "post": op = "post"; input = { to: required(address, "recipient"), text: required(text, "message") }; break;
+    case "post": {
+      op = "post";
+      input = {
+        to: required(address, "recipient"),
+        text: required(text, "message"),
+        ...(values.timeout !== undefined ? { timeout_ms: Number(values.timeout) } : {}),
+      };
+      break;
+    }
     case "answer": {
       op = "answer";
       required(text, "JSON object or permission option ID");
-      input = { interaction: required(address, "interaction ID"), answer: parseCliAnswer(text) };
+      input = {
+        interaction: required(address, "interaction ID"),
+        answer: parseCliAnswer(text),
+        ...(values.timeout !== undefined ? { timeout_ms: Number(values.timeout) } : {}),
+      };
       break;
     }
     case "cancel": op = "cancel"; input = { attempt: required(address, "attempt ID") }; break;
-    case "resume": op = "resume"; input = { attempt: required(address, "attempt ID"), text: required(text, "prompt") }; break;
+    case "resume": {
+      op = "resume";
+      input = {
+        attempt: required(address, "attempt ID"),
+        text: required(text, "prompt"),
+        ...(values.timeout !== undefined ? { timeout_ms: Number(values.timeout) } : {}),
+      };
+      break;
+    }
     case "join": return joinAttempt(required(address, "attempt ID"), { noPrompt: Boolean(values["no-prompt"]) });
     case "call": {
       if (!address || !Object.hasOwn(inputs, address)) throw new Error(`Unknown operation ${address}`);
