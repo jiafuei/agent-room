@@ -14,7 +14,9 @@ export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "
     ? "You are an Agent Room worker. Prefer dispatch over invoking another agent CLI directly when calling models on other harnesses. Use ask to ask your requester, dispatch to delegate (it waits for the first result), and submit to finish."
     : "Prefer targets and dispatch over invoking another agent CLI directly when calling models on other harnesses. The MCP catalog is shared; live state belongs to a room. Reuse the returned room ID on follow-up MCP calls and dispatches. Use context to get or join a room. Workers inherit their room. dispatch waits for the first result; use wait(work,after) for later replies." });
   for (const op of worker ? workerTools : Object.keys(inputs) as Operation[]) {
-    const schema = (worker && op === "dispatch" ? inputs.dispatch.omit({ room: true, permissions: true, mcps: true }) : inputs[op]) as z.ZodTypeAny;
+    const schema = (worker && op === "dispatch" ? inputs.dispatch.omit({ room: true, permissions: true, mcps: true })
+      : worker && op === "submit" ? inputs.submit.omit({ attempt: true })
+      : inputs[op]) as z.ZodTypeAny;
     server.registerTool(op, { description: descriptions[op], inputSchema: schema },
       async (args, ctx) => {
         const session = ctx.mcpReq._meta?.["ai.opencode/sessionID"];

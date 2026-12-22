@@ -47,6 +47,7 @@ export class Board {
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, filename TEXT NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS archived_works (work TEXT PRIMARY KEY);
     `);
     // Databases created before traces carried a time gain the column; older rows have none.
     if (!this.db.query("SELECT 1 FROM pragma_table_info('traces') WHERE name='time'").get())
@@ -70,6 +71,14 @@ export class Board {
     this.db.prepare("UPDATE attempts SET state=? WHERE id=?").run(state, id);
     this.trace(id, "state", state);
     queueMicrotask(() => this.changes.emit("board"));
+  }
+  setArchived(work: string, archived: boolean) {
+    if (archived) this.db.prepare("INSERT OR IGNORE INTO archived_works(work) VALUES(?)").run(work);
+    else this.db.prepare("DELETE FROM archived_works WHERE work=?").run(work);
+    queueMicrotask(() => this.changes.emit("board"));
+  }
+  archivedWorks(): string[] {
+    return this.db.query<{ work: string }, []>("SELECT work FROM archived_works ORDER BY rowid").all().map(r => r.work);
   }
   queueDelivery(entry: number, destination: string) {
     this.db.prepare("INSERT INTO deliveries(entry,destination,message_id) VALUES(?,?,?)")

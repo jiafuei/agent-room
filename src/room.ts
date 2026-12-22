@@ -127,11 +127,36 @@ export class Room {
     return room;
   }
   firstPrompt(a: Attempt) {
-    const history = this.board.db.prepare("SELECT 1 FROM attempts WHERE work=? AND id<>? LIMIT 1").get(a.work, a.id)
+    const priorAttempt = this.board.db.query<{ id: string; target: string; state: State }, [string, string]>(
+      "SELECT id,target,state FROM attempts WHERE work=? AND id<>? ORDER BY rowid DESC LIMIT 1",
+    ).get(a.work, a.id);
+    const priorEntry = priorAttempt ? this.board.db.query<{ attempt: string; kind: string; text: string; data: string }, [string, string]>(
+      "SELECT attempt,kind,text,data FROM entries WHERE work=? AND attempt<>? AND kind IN ('submitted','turn_ended') ORDER BY cursor DESC LIMIT 1",
+    ).get(a.work, a.id) : null;
+    let inlineContext = "";
+    if (priorAttempt) {
+      const entryAttempt = priorEntry && priorEntry.attempt !== priorAttempt.id
+        ? this.board.db.query<{ id: string; target: string; state: State }, [string]>("SELECT id,target,state FROM attempts WHERE id=?").get(priorEntry.attempt) ?? priorAttempt
+        : priorAttempt;
+      const lines = [`Prior attempt: ${entryAttempt.target} (${entryAttempt.state})`];
+      if (priorAttempt.id !== entryAttempt.id) lines.push(`Latest prior attempt: ${priorAttempt.target} (${priorAttempt.state})`);
+      if (priorEntry) {
+        const raw = priorEntry.text.trim();
+        const summary = raw.length > 2000 ? `${raw.slice(0, 2000)}… [truncated]` : raw;
+        if (summary) lines.push(summary);
+        const { artifacts } = JSON.parse(priorEntry.data) as { artifacts?: Artifact[] };
+        if (artifacts?.length) lines.push(`Artifacts: ${artifacts.map(f => `${f.filename} (${f.id})`).join(", ")}`);
+      }
+      inlineContext = `\n\n${lines.join("\n")}`;
+    }
+    if (this.profiles[a.target].mcp === "none") {
+      const handoff = priorAttempt ? " This is a handoff." : "";
+      return `${a.goal}\n\n${a.work} (${a.id}).${handoff} Return your findings in your final message.${inlineContext}`;
+    }
+    const history = priorAttempt
       ? ` This is a handoff. Read ${a.work} with read for prior attempts, findings, and artifact IDs.` : "";
-    if (this.profiles[a.target].mcp === "none") return `${a.goal}\n\n${a.work} (${a.id}). Return your findings in your final message.`;
     const readOnly = a.permissions === "read_only" ? " This attempt is read-only: Agent Room refuses file edits and shell commands, so use read and search tools." : "";
-    return `${a.goal}\n\nYour Agent Room assignment is ${a.work} (${a.id}).${history}${readOnly} Use the agent_room tools to ask the requester, delegate, or post findings. When finished call submit with the answer and any relevant workspace files.`;
+    return `${a.goal}\n\nYour Agent Room assignment is ${a.work} (${a.id}).${history}${readOnly} Use the agent_room tools to ask the requester, delegate, or post findings. When finished call submit with the answer and any relevant workspace files.${inlineContext}`;
   }
   async call(name: Operation, raw: unknown, caller: Caller, signal: AbortSignal) {
     switch (name) {
@@ -224,9 +249,28 @@ export class Room {
         this.enqueue({ ...a, state: "running" }, text);
         return { work: a.work, attempt: a.id, after: entry.cursor };
       }
+      case "archive": {
+        if (caller.attempt) throw new HttpError(403, "Operation archive is not allowed for a worker");
+        const { work, archived } = inputs.archive.parse(raw);
+        this.board.latest(work);
+        this.board.setArchived(work, archived);
+        return { work, archived };
+      }
       case "submit": {
-        if (!caller.attempt) throw new HttpError(400, "Only a worker's bound room connection can submit its assignment");
-        return this.submit(caller.attempt, inputs.submit.parse(raw));
+        const parsed = inputs.submit.parse(raw);
+        if (caller.attempt) {
+          if (parsed.attempt && parsed.attempt !== caller.attempt.id)
+            throw new HttpError(403, "Cannot submit another attempt");
+          return this.submit(caller.attempt, parsed);
+        }
+        if (!parsed.attempt)
+          throw new HttpError(400, "Only a worker's bound room connection can submit its assignment");
+        if (parsed.files.length > 0)
+          throw new HttpError(400, "File attachments require a worker workspace");
+        const a = this.board.attempt(parsed.attempt);
+        if (a.state !== "idle")
+          throw new HttpError(400, "Only an idle unsubmitted attempt can be promoted to submitted");
+        return this.submit(a, { ...parsed, files: [] });
       }
       case "ask": {
         if (!caller.attempt) throw new HttpError(400, "Only a managed worker can ask its requester");
@@ -594,32 +638,100 @@ export class Room {
     } else result.address = address;
     return result;
   }
-  async wait({ work, after, timeout_ms }: Input<"wait">, signal: AbortSignal): Promise<Record<string, unknown>> {
-    let cursor = after;
-    const read = () => {
-      const a = this.board.latest(work);
-      for (;;) {
-        const entries = this.board.entries("work", work, cursor);
-        const entry = entries.find(e => notices.has(e.kind));
-        if (entry) return { work, after: entry.cursor, entry, state: a.state };
-        cursor = entries.at(-1)?.cursor ?? cursor;
-        if (entries.length < 100) break;
+  async wait({ work, after, works, timeout_ms }: Input<"wait">, signal: AbortSignal): Promise<Record<string, unknown>> {
+    if (!work && !works?.length) throw new HttpError(400, "Specify work or works");
+    if (!works?.length) {
+      const targetWork = work!;
+      let cursor = after;
+      const read = () => {
+        const a = this.board.latest(targetWork);
+        for (;;) {
+          const entries = this.board.entries("work", targetWork, cursor);
+          const entry = entries.find(e => notices.has(e.kind));
+          if (entry) return { work: targetWork, after: entry.cursor, entry, state: a.state };
+          cursor = entries.at(-1)?.cursor ?? cursor;
+          if (entries.length < 100) break;
+        }
+        if (finished(a.state) || (a.state === "idle" && !this.board.nextDelivery(a.id))) return { work: targetWork, after: cursor, state: a.state };
+      };
+      const current = read();
+      if (current) return current;
+      signal.throwIfAborted();
+      const changed = Promise.withResolvers<Record<string, unknown>>();
+      const update = () => { const value = read(); if (value) changed.resolve(value); };
+      const abort = () => changed.reject(new Error("Wait disconnected"));
+      const timer = setTimeout(() => changed.resolve({ work: targetWork, after: cursor, state: this.board.latest(targetWork).state, timeout: true }), timeout_ms);
+      this.board.changes.on(targetWork, update);
+      signal.addEventListener("abort", abort, { once: true });
+      try { return await changed.promise; }
+      finally {
+        clearTimeout(timer);
+        this.board.changes.off(targetWork, update);
+        signal.removeEventListener("abort", abort);
       }
-      if (finished(a.state) || (a.state === "idle" && !this.board.nextDelivery(a.id))) return { work, after: cursor, state: a.state };
+    }
+
+    const cursors: Record<string, number> = {};
+    const uniqueWorks: string[] = [];
+    for (const item of works) {
+      if (Object.hasOwn(cursors, item.work)) {
+        cursors[item.work] = Math.min(cursors[item.work]!, item.after);
+      } else {
+        cursors[item.work] = item.after;
+        uniqueWorks.push(item.work);
+      }
+    }
+    for (const w of uniqueWorks) this.board.latest(w);
+
+    const read = (): Record<string, unknown> | undefined => {
+      const states: Record<string, State> = {};
+      let allSettled = true;
+      for (const w of uniqueWorks) {
+        const latest = this.board.latest(w);
+        for (;;) {
+          const entries = this.board.entries("work", w, cursors[w]!);
+          const entry = entries.find(e => notices.has(e.kind));
+          if (entry) {
+            cursors[w] = entry.cursor;
+            return { work: w, after: entry.cursor, entry, state: latest.state, cursors: { ...cursors } };
+          }
+          cursors[w] = entries.at(-1)?.cursor ?? cursors[w]!;
+          if (entries.length < 100) break;
+        }
+        states[w] = latest.state;
+        if (!(finished(latest.state) || (latest.state === "idle" && !this.board.nextDelivery(latest.id)))) {
+          allSettled = false;
+        }
+      }
+      if (allSettled) {
+        const first = works[0]!.work;
+        return { work: first, after: cursors[first]!, state: states[first]!, states, cursors: { ...cursors } };
+      }
     };
     const current = read();
     if (current) return current;
     signal.throwIfAborted();
     const changed = Promise.withResolvers<Record<string, unknown>>();
-    const update = () => { const value = read(); if (value) changed.resolve(value); };
+    const update = () => {
+      try {
+        const value = read();
+        if (value) changed.resolve(value);
+      } catch (error) {
+        changed.reject(error);
+      }
+    };
     const abort = () => changed.reject(new Error("Wait disconnected"));
-    const timer = setTimeout(() => changed.resolve({ work, after: cursor, state: this.board.latest(work).state, timeout: true }), timeout_ms);
-    this.board.changes.on(work, update);
+    const timer = setTimeout(() => {
+      const states: Record<string, State> = {};
+      for (const w of uniqueWorks) states[w] = this.board.latest(w).state;
+      changed.resolve({ timeout: true, states, cursors: { ...cursors } });
+    }, timeout_ms);
+    for (const w of uniqueWorks) this.board.changes.on(w, update);
     signal.addEventListener("abort", abort, { once: true });
     try { return await changed.promise; }
     finally {
       clearTimeout(timer);
-      this.board.changes.off(work, update);
+      for (const w of uniqueWorks) this.board.changes.off(w, update);
       signal.removeEventListener("abort", abort);
     }
   }

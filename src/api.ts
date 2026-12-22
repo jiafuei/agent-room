@@ -39,15 +39,22 @@ export const inputs = {
   read: z.object({ address: id.optional(), after: z.number().int().nonnegative().default(0),
     permissions: z.boolean().default(false).describe("Include permission requests and approvals.") }),
   wait: z.object({
-    work: id, after: z.number().int().nonnegative().default(0),
+    work: id.optional().describe("Single work ID to wait on."),
+    after: z.number().int().nonnegative().default(0),
+    works: z.array(z.object({ work: id, after: z.number().int().nonnegative().default(0) })).min(1).optional()
+      .describe("Multiple works to wait on concurrently; returns when any produces a notice or all settle."),
     timeout_ms: z.number().int().nonnegative().max(2147483647).default(30000),
   }),
   post: z.object({ to: id, text: id, files: attachments }),
-  submit: z.object({ text: id, files: attachments }),
+  submit: z.object({
+    text: id, files: attachments,
+    attempt: id.optional().describe("Owner/board only: promote an idle unsubmitted attempt to submitted."),
+  }),
   ask: z.object({ question: id, choices: z.array(z.string()).optional() }),
   answer: z.object({ interaction: id, answer: z.unknown().optional().describe("Form values or a short answer. For a permission, pass {option: <optionId>}, or omit it to show the user a form.") }),
   cancel: z.object({ attempt: id }),
   resume: z.object({ attempt: id, text: id.describe("The next prompt to send to the saved harness session.") }),
+  archive: z.object({ work: id, archived: z.boolean().default(true) }),
 };
 export type Operation = keyof typeof inputs;
 export type Input<K extends Operation> = z.infer<(typeof inputs)[K]>;
@@ -68,6 +75,7 @@ export const descriptions: Record<Operation, string> = {
   answer: "Answer an outstanding worker question or permission request. Pass a form's field values as an object, or {option: <optionId>} for a permission.",
   cancel: "Stop a managed attempt and preserve its published work.",
   resume: "Reconnect an interrupted worker to its saved harness conversation and send a new prompt. Does not retry the old prompt.",
+  archive: "Archive or unarchive a work tree on the board.",
 };
 
 export type State = "queued" | "running" | "needs_input" | "waiting_on_child" | "idle" | "submitted" | "failed" | "cancelled" | "unknown";

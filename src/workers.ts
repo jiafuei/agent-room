@@ -214,6 +214,59 @@ function mcpEndpoints(host: WorkerHost) {
   }))];
 }
 
+function capDetail(text: string, max = 1200): string | undefined {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
+function formatJsonDetail(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return capDetail(value);
+  if (typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0) return undefined;
+  try { return capDetail(JSON.stringify(value, null, 2)); }
+  catch { return capDetail(String(value)); }
+}
+
+function extractClaudeContent(content: unknown): string | undefined {
+  if (content === undefined || content === null) return undefined;
+  if (typeof content === "string") return capDetail(content);
+  if (Array.isArray(content)) {
+    const parts = content.map(item => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object" && "text" in item && typeof (item as { text?: unknown }).text === "string")
+        return (item as { text: string }).text;
+      try { return JSON.stringify(item); } catch { return String(item); }
+    });
+    return capDetail(parts.filter(Boolean).join("\n"));
+  }
+  return formatJsonDetail(content);
+}
+
+function acpToolDetail(update: { rawInput?: unknown; content?: ReadonlyArray<unknown> | null }): string | undefined {
+  const parts: string[] = [];
+  if (update.rawInput !== undefined && update.rawInput !== null) {
+    const input = formatJsonDetail(update.rawInput);
+    if (input) parts.push(input);
+  }
+  if (Array.isArray(update.content)) {
+    for (const raw of update.content) {
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as Record<string, any>;
+      if (item.type === "content" && item.content?.type === "text" && typeof item.content.text === "string") {
+        if (item.content.text.trim()) parts.push(item.content.text.trim());
+      } else if (item.type === "text" && typeof item.text === "string") {
+        if (item.text.trim()) parts.push(item.text.trim());
+      } else if (item.type === "diff" && typeof item.path === "string") {
+        const oldBlock = typeof item.oldText === "string" && item.oldText ? `--- ${item.path}\n${item.oldText}\n` : "";
+        const newBlock = typeof item.newText === "string" ? `+++ ${item.path}\n${item.newText}` : `diff ${item.path}`;
+        parts.push(`${oldBlock}${newBlock}`);
+      }
+    }
+  }
+  return capDetail(parts.join("\n\n"));
+}
+
 export async function startWorker(profile: Profile, host: WorkerHost, signal: AbortSignal): Promise<Worker> {
   const { attempt, token, mcpUrl } = host;
   const env = { ...process.env, ...profile.env, ...(attempt.permissions === "read_only" ? profile.readOnlyEnv : {}), AGENT_ROOM_TOKEN: token };
@@ -235,7 +288,11 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
     } else if (update.sessionUpdate === "plan") {
       host.trace("plan", update.entries);
     } else if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      const payload = { id: update.toolCallId, name: update.name, kind: update.kind, title: update.title, status: update.status };
+      const detail = acpToolDetail(update);
+      const payload = {
+        id: update.toolCallId, name: update.name, kind: update.kind, title: update.title, status: update.status,
+        ...(detail ? { detail } : {}),
+      };
       const sig = JSON.stringify(payload);
       if (update.toolCallId && lastTool.get(update.toolCallId) === sig) return;
       if (update.toolCallId) lastTool.set(update.toolCallId, sig);
@@ -427,14 +484,18 @@ function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv
             }
             for (const part of parts) {
               if (part.type === "thinking" && !streamedThought) host.trace("thought", part.thinking);
-              if (part.type === "tool_use")
-                host.trace("tool", { id: part.id, name: part.name, title: claudeToolTitle(part.name, part.input), status: "in_progress" });
+              if (part.type === "tool_use") {
+                const detail = formatJsonDetail(part.input);
+                host.trace("tool", { id: part.id, name: part.name, title: claudeToolTitle(part.name, part.input), status: "in_progress", ...(detail ? { detail } : {}) });
+              }
             }
           }
           if (event.type === "user" && Array.isArray(event.message?.content)) {
             for (const part of event.message.content) {
-              if (part.type === "tool_result" && part.tool_use_id)
-                host.trace("tool", { id: part.tool_use_id, status: part.is_error ? "failed" : "completed" });
+              if (part.type === "tool_result" && part.tool_use_id) {
+                const detail = part.is_error ? extractClaudeContent(part.content) : undefined;
+                host.trace("tool", { id: part.tool_use_id, status: part.is_error ? "failed" : "completed", ...(detail ? { detail } : {}) });
+              }
             }
           }
           if (event.type === "result") {
