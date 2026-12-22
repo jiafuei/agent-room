@@ -1,13 +1,14 @@
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { HttpError, inputs, type Caller, type Operation, type JsonAnswer } from "./api.ts";
 import { boardTokenPath, home, lockPath, logPath, origin, pidPath, port, tokenPath } from "./config.ts";
 import { makeMcp, workerTools, type Endpoint } from "./mcp.ts";
 import { Room } from "./room.ts";
+import { artifactMime } from "./workspace.ts";
 
 export interface DaemonHealth {
   ok: true; pid: number; port: number; home: string; startedAt: string;
@@ -192,31 +193,6 @@ function readOrCreateSecret(path: string) {
   }
 }
 
-const IMAGE_MIMES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
-const TEXT_EXTS = new Set([
-  ".txt", ".md", ".markdown", ".mdx", ".json", ".jsonc", ".jsonl", ".ndjson",
-  ".diff", ".patch", ".log", ".csv", ".tsv",
-  ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
-  ".html", ".htm", ".css", ".scss", ".less", ".xml",
-  ".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf",
-  ".sh", ".bash", ".zsh", ".fish", ".ps1", ".bat",
-  ".py", ".rb", ".go", ".rs", ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".hpp",
-  ".cs", ".swift", ".m", ".php", ".lua", ".zig", ".sql", ".graphql", ".gql", ".proto", ".vue", ".svelte",
-]);
-
-function artifactMime(filename: string): string {
-  const ext = extname(filename).toLowerCase();
-  if (IMAGE_MIMES[ext]) return IMAGE_MIMES[ext]!;
-  if (TEXT_EXTS.has(ext)) return "text/plain; charset=utf-8";
-  return "application/octet-stream";
-}
-
 function resolveExistingDir(dir?: string | null): string | undefined {
   if (!dir || !isAbsolute(dir)) return undefined;
   try {
@@ -254,9 +230,15 @@ export async function serve() {
         if (!caller.attempt || room.profiles[caller.attempt.target].driver !== "claude") throw new HttpError(400, "Not a Claude worker");
         const request = args as JsonAnswer;
         const result = await room.ask(caller.attempt, "permission", `Claude wants to use ${request.tool_name}: ${JSON.stringify(request.input)}`, {
-          options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }], tool: request,
+          options: [
+            { optionId: "allow", name: "Allow once", kind: "allow_once" },
+            { optionId: "allow_tool", name: `Always allow ${request.tool_name}`, kind: "allow_always" },
+            { optionId: "allow_all", name: "Allow all tools for this attempt", kind: "allow_always" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          tool: request,
         }, signal);
-        if (result.option === "allow") return { behavior: "allow" };
+        if (String(result.option).startsWith("allow")) return { behavior: "allow" };
         const note = typeof result.note === "string" ? result.note.trim() : "";
         return { behavior: "deny", message: note ? `Declined by user: ${note}` : "Declined by user" };
       }
@@ -298,7 +280,7 @@ export async function serve() {
       } });
     }
     const token = req.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
-    const caller = token === boardToken ? {} : room.authenticate(token, owner);
+    const caller: Caller | undefined = token === boardToken ? { isBoard: true } : room.authenticate(token, owner);
     if (!caller) return Response.json({ error: "Agent Room credential required" }, { status: 401 });
     if (url.pathname === "/admin/shutdown" && token === owner && req.method === "POST") {
       let body: { drain?: boolean; timeout_ms?: number } = {};
@@ -335,7 +317,7 @@ export async function serve() {
       const sharedMcps = room.shared.refresh(undefined, boardCwd);
       const archived = room.board.archivedWorks();
       // The board groups attempts into work trees and shows their activity, so it needs more than read() lists.
-      const attempts = room.board.db.query<Record<string, unknown> & { mcps: string }, []>(`SELECT a.id,a.work,a.room,a.target,a.goal,a.state,a.cwd,a.parent,a.model,a.effort,
+      const attempts = room.board.db.query<Record<string, unknown> & { mcps: string }, []>(`SELECT a.id,a.work,a.room,a.target,a.goal,a.state,a.cwd,a.source_cwd,a.parent,a.model,a.effort,
         a.permissions,a.mcps,a.resumable,a.session IS NOT NULL AS has_session,(SELECT min(time) FROM entries e WHERE e.work=a.work AND e.attempt=a.id) AS started,
         (SELECT max(time) FROM entries e WHERE e.work=a.work AND e.attempt=a.id) AS updated
         FROM attempts a ORDER BY a.rowid DESC LIMIT 300`).all().map(row => ({ ...row, mcps: JSON.parse(row.mcps) as string[] }));

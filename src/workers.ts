@@ -11,8 +11,13 @@ import type { Profile } from "./config.ts";
 export const claudeReadTools = ["Read", "Grep", "Glob", "WebFetch", "WebSearch"];
 
 type Choices = { values: string[]; default?: string; hint?: string };
+type DescribeResult = { model?: Choices; effort?: Choices };
 const DESCRIBE_TTL_MS = 10 * 60_000;
-const describeCache = new Map<string, { expires: number; promise: Promise<{ model?: Choices; effort?: Choices }> }>();
+const describeCache = new Map<string, { expires: number; promise: Promise<DescribeResult>; resolved?: DescribeResult }>();
+
+function describeCacheKey(profile: Profile, model?: string): string {
+  return JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env, model ?? profile.model ?? null]);
+}
 
 type ProbeConfigOption = {
   id: string; category?: string | null; type: string; currentValue?: string | boolean;
@@ -194,17 +199,31 @@ async function fetchDescribe(profile: Profile, requestedModel?: string, attempt 
   }
 }
 
+// Reads an unexpired resolved describeCache entry without spawning any probe subprocess.
+export function peekDescribe(profile: Profile, model?: string): DescribeResult | undefined {
+  const cached = describeCache.get(describeCacheKey(profile, model));
+  return cached && cached.expires > Date.now() ? cached.resolved : undefined;
+}
+
 // Starts a throwaway session to read the harness's model and effort choices, cached per profile and model.
-export function describe(profile: Profile, model?: string, refresh = false): Promise<{ model?: Choices; effort?: Choices }> {
+export function describe(profile: Profile, model?: string, refresh = false): Promise<DescribeResult> {
   if (profile.driver === "claude") return fetchDescribe(profile, model);
-  const key = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env, model ?? profile.model ?? null]);
+  const key = describeCacheKey(profile, model);
   const cached = !refresh ? describeCache.get(key) : undefined;
   if (cached && cached.expires > Date.now()) return cached.promise;
-  const promise = fetchDescribe(profile, model).catch(error => {
+  const entry: { expires: number; promise: Promise<DescribeResult>; resolved?: DescribeResult } = {
+    expires: Date.now() + DESCRIBE_TTL_MS,
+    promise: undefined!,
+  };
+  const promise = fetchDescribe(profile, model).then(res => {
+    entry.resolved = res;
+    return res;
+  }, error => {
     if (describeCache.get(key)?.promise === promise) describeCache.delete(key);
     throw error;
   });
-  describeCache.set(key, { expires: Date.now() + DESCRIBE_TTL_MS, promise });
+  entry.promise = promise;
+  describeCache.set(key, entry);
   return promise;
 }
 
