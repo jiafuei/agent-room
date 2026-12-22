@@ -1,8 +1,14 @@
 import { test, expect, onTestFinished } from "bun:test";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
+import { createInterface as createLineReader } from "node:readline";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 const cli = join(import.meta.dir, "../src/cli.ts");
 
@@ -247,7 +253,13 @@ test("help lists new commands and flags, and subcommand --help prints usage", as
     expect(res.stdout).toContain("agent-room wait WORK [WORK ...]");
     expect(res.stdout).toContain("agent-room accept ATTEMPT [TEXT]");
     expect(res.stdout).toContain("agent-room archive WORK");
+    expect(res.stdout).toContain("--cleanup-worktree");
     expect(res.stdout).toContain("agent-room unarchive WORK");
+    expect(res.stdout).toContain("--worktree");
+    expect(res.stdout).toContain("--details");
+    expect(res.stdout).toContain("agent-room answer INPUT JSON|CHOICE [--timeout MS]");
+    expect(res.stdout).toContain("agent-room post ADDRESS MESSAGE [--timeout MS]");
+    expect(res.stdout).toContain("agent-room resume ATTEMPT PROMPT [--timeout MS]");
     expect(res.stdout).toContain("--no-live");
     expect(res.stdout).toContain("--no-prompt");
     expect(res.stdout).toContain("--json");
@@ -746,4 +758,478 @@ test("join skips already-answered historical needs_input, prompts inline for liv
   const noPromptDone = await joinedNoPrompt.finish();
   expect(noPromptDone.code).toBe(0);
   expect(noPromptDone.stderr).toBe("");
+});
+
+test("stdio MCP context pins room for anonymous hosts, switches cleanly, and isolates OpenCode/Claude sessions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-room-stdio-sticky-"));
+  const home = join(root, "room");
+  const cwd = join(root, "repo");
+  await mkdir(home, { recursive: true });
+  await mkdir(cwd, { recursive: true });
+  await mkdir(join(root, ".config/opencode"), { recursive: true });
+  await mkdir(join(root, ".gemini/config"), { recursive: true });
+  await writeFile(join(root, ".gemini/config/mcp_config.json"), "");
+  await writeFile(join(root, ".config/opencode/opencode.jsonc"), JSON.stringify({
+    mcp: {
+      servers: {
+        notebook: { type: "local", command: [process.execPath, join(import.meta.dir, "fixture-mcp.ts")] },
+      },
+    },
+  }));
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")] },
+  }));
+
+  const socket = createServer().listen(0, "127.0.0.1");
+  await once(socket, "listening");
+  const port = (socket.address() as AddressInfo).port;
+  await new Promise<void>(r => socket.close(() => r()));
+
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>),
+    HOME: root,
+    XDG_CONFIG_HOME: join(root, ".config"),
+    AGENT_ROOM_HOME: home,
+    AGENT_ROOM_PORT: String(port),
+  };
+  for (const key of [
+    "AGENT_ROOM_MCP_CONFIG",
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_SESSION_ID",
+    "AGENT_ROOM_TOKEN",
+  ]) {
+    delete env[key];
+  }
+
+  const daemon = spawn(process.execPath, [cli, "serve"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  onTestFinished(async () => {
+    if (daemon.exitCode === null) {
+      const closed = once(daemon, "exit");
+      daemon.kill();
+      await closed;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  for await (const line of createLineReader({ input: daemon.stderr })) {
+    if (line.startsWith("Agent Room listening")) break;
+  }
+
+  const client = new Client({ name: "anonymous-stdio-host", version: "1.0.0" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "mcp"], cwd, env }));
+  onTestFinished(async () => { await client.close().catch(() => {}); });
+
+  async function callJson(name: string, args: Record<string, unknown> = {}, meta?: Record<string, string>) {
+    const res = await client.callTool({ name, arguments: args, _meta: meta });
+    expect(res.isError).not.toBe(true);
+    const [first] = res.content;
+    expect(first?.type).toBe("text");
+    return JSON.parse((first as { type: "text"; text: string }).text);
+  }
+
+  // (a) Anonymous calls BEFORE context stay unpinned (each call without room gets an isolated room).
+  const anonWrite = await client.callTool({
+    name: "mcp_call",
+    arguments: { server: "notebook", name: "append", arguments: { text: "ephemeral-before-context" } },
+  });
+  expect(anonWrite.isError).not.toBe(true);
+  const ephemeralRoom = anonWrite._meta?.["agent-room/room"] as string;
+  expect(typeof ephemeralRoom).toBe("string");
+
+  const anonReadBefore = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(anonReadBefore.room).not.toBe(ephemeralRoom);
+  expect(anonReadBefore.contents[0].text).toBe("");
+
+  // (b) Calling context({}) or context({ room: "room:shared" }) without session identity pins joinedRoom
+  //     for subsequent mcp_call / mcp_read / dispatch calls on that stdio connection.
+  const autoCtx1 = await callJson("context", {});
+  expect(typeof autoCtx1.room).toBe("string");
+  const autoCtx2 = await callJson("context", {});
+  expect(autoCtx2.room).toBe(autoCtx1.room);
+
+  await client.callTool({
+    name: "mcp_call",
+    arguments: { server: "notebook", name: "append", arguments: { text: "auto-pinned" } },
+  });
+  const autoRead = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(autoRead.room).toBe(autoCtx1.room);
+  expect(autoRead.contents[0].text).toBe("auto-pinned");
+
+  const sharedCtx = await callJson("context", { room: "room:shared" });
+  expect(sharedCtx.room).toBe("room:shared");
+
+  await client.callTool({
+    name: "mcp_call",
+    arguments: { server: "notebook", name: "append", arguments: { text: "shared-note" } },
+  });
+  const sharedRead = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(sharedRead.room).toBe("room:shared");
+  expect(sharedRead.contents[0].text).toBe("shared-note");
+
+  const dispatched = await callJson("dispatch", {
+    target: "fixture",
+    goal: "Review shared notes",
+    cwd,
+    mcps: ["notebook"],
+    timeout_ms: 0,
+  });
+  expect(dispatched.room).toBe("room:shared");
+  const waited = await callJson("wait", { work: dispatched.work, after: dispatched.after });
+  expect(waited.entry.text).toBe("Review: shared-note");
+
+  // Passing an explicit room on a non-context call overrides joinedRoom for that call without Conflicting rooms or unpinning.
+  const peekAuto = await callJson("mcp_read", { server: "notebook", uri: "notes://current", room: autoCtx1.room });
+  expect(peekAuto.room).toBe(autoCtx1.room);
+  expect(peekAuto.contents[0].text).toBe("auto-pinned");
+  expect((await callJson("mcp_read", { server: "notebook", uri: "notes://current" })).room).toBe("room:shared");
+
+  // (c) Calling context({ room: "room:other" }) later switches joinedRoom cleanly without Conflicting rooms.
+  const otherCtx = await callJson("context", { room: "room:other" });
+  expect(otherCtx.room).toBe("room:other");
+  const otherInitial = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(otherInitial.room).toBe("room:other");
+  expect(otherInitial.contents[0].text).toBe("");
+
+  await client.callTool({
+    name: "mcp_call",
+    arguments: { server: "notebook", name: "append", arguments: { text: "other-note" } },
+  });
+  const otherAfterWrite = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(otherAfterWrite.room).toBe("room:other");
+  expect(otherAfterWrite.contents[0].text).toBe("other-note");
+
+  // (d) Any call carrying _meta["ai.opencode/sessionID"] completely ignores (and never mutates) joinedRoom.
+  const ocMeta = { "ai.opencode/sessionID": "oc-session-42" };
+  const ocRead1 = await callJson("mcp_read", { server: "notebook", uri: "notes://current" }, ocMeta);
+  expect(ocRead1.room).not.toBe("room:other");
+  expect(ocRead1.contents[0].text).toBe("");
+
+  const ocJoined = await callJson("context", { room: "room:shared" }, ocMeta);
+  expect(ocJoined.room).toBe("room:shared");
+  const ocRead2 = await callJson("mcp_read", { server: "notebook", uri: "notes://current" }, ocMeta);
+  expect(ocRead2.room).toBe("room:shared");
+  expect(ocRead2.contents[0].text).toBe("shared-note");
+
+  // Anonymous stdio state on the same connection is still pinned to room:other.
+  const stillOther = await callJson("mcp_read", { server: "notebook", uri: "notes://current" });
+  expect(stillOther.room).toBe("room:other");
+  expect(stillOther.contents[0].text).toBe("other-note");
+}, 30000);
+
+test("CLI parity flags (--worktree, --details, --cleanup-worktree, --timeout) and TTY progress/artifact formatting", async () => {
+  const daemon = await startMockDaemon();
+  daemon.setHealth({});
+
+  daemon.setApi((op, body) => {
+    if (op === "dispatch") {
+      return {
+        work: "work:wt-1",
+        attempt: "attempt:wt-1",
+        room: "room:wt-1",
+        reply_to: "local",
+        after: 1,
+        state: "queued",
+        delivery: "wake",
+        request_key: "k-wt",
+      };
+    }
+    if (op === "targets") {
+      if (body.target === "claude") {
+        return {
+          name: "claude",
+          command: "claude",
+          args: ["--print"],
+          capabilities: { driver: "claude", mcp: "http", canDelegate: true, readOnly: "strict" },
+          available: {
+            model: { default: "claude-sonnet-4-6", values: ["claude-sonnet-4-6"] },
+          },
+        };
+      }
+      if (body.details) {
+        return [
+          {
+            name: "claude",
+            installed: true,
+            driver: "claude",
+            mcp: "http",
+            canDelegate: true,
+            readOnly: "strict",
+            defaultModel: "claude-sonnet-4-6",
+            defaultEffort: "high",
+          },
+          {
+            name: "codex",
+            installed: false,
+            driver: "acp",
+            mcp: "stdio",
+            canDelegate: true,
+            readOnly: "commands_only",
+            defaultModel: null,
+            defaultEffort: null,
+          },
+          { name: "minimal", installed: true },
+        ];
+      }
+      return ["claude"];
+    }
+    if (op === "archive") {
+      return { work: body.work, archived: body.archived, ...(body.cleanup_worktree ? { cleaned: true } : {}) };
+    }
+    if (op === "post") {
+      if (body.timeout_ms === 100) {
+        return {
+          cursor: 10,
+          after: 10,
+          work: "work:p1",
+          recipient: body.to,
+          state: "running",
+          timeout: true,
+          progress: {
+            attempt: "attempt:p1",
+            target: "claude",
+            state: "running",
+            tool_calls: 3,
+            last_tool: { name: "Read", title: "src/cli.ts", status: "completed" },
+          },
+        };
+      }
+      if (body.timeout_ms) {
+        return {
+          cursor: 10,
+          after: 12,
+          work: "work:p1",
+          recipient: body.to,
+          state: "submitted",
+          entry: {
+            cursor: 12,
+            work: "work:p1",
+            attempt: "attempt:p1",
+            room: "room:1",
+            recipient: "local",
+            kind: "submitted",
+            text: "Updated report ready",
+            data: { artifacts: [{ id: "artifact:9", filename: "summary.md", digest: "d9", size: 20 }] },
+            time: "",
+          },
+        };
+      }
+      return { cursor: 10, recipient: body.to };
+    }
+    if (op === "answer") {
+      if (body.timeout_ms) {
+        return {
+          cursor: 15,
+          after: 16,
+          work: "work:a1",
+          state: "needs_input",
+          data: { interaction: body.interaction },
+          entry: {
+            cursor: 16,
+            work: "work:a1",
+            attempt: "attempt:a1",
+            room: "room:1",
+            recipient: "local",
+            kind: "needs_input",
+            text: "Confirm deploy?",
+            data: { interaction: "input:next-1", kind: "question" },
+            time: "",
+          },
+        };
+      }
+      return { cursor: 15, data: { interaction: body.interaction } };
+    }
+    if (op === "resume") {
+      if (body.timeout_ms) {
+        return {
+          work: "work:r1",
+          attempt: body.attempt,
+          after: 22,
+          state: "submitted",
+          entry: {
+            cursor: 22,
+            work: "work:r1",
+            attempt: body.attempt,
+            room: "room:1",
+            recipient: "local",
+            kind: "submitted",
+            text: "Resumed and finished",
+            data: {},
+            time: "",
+          },
+        };
+      }
+      return { work: "work:r1", attempt: body.attempt, after: 20 };
+    }
+    if (op === "wait") {
+      if (body.works) {
+        return {
+          timeout: true,
+          states: { "work:1": "running", "work:2": "running" },
+          cursors: { "work:1": 4, "work:2": 8 },
+          progress: {
+            "work:1": {
+              attempt: "attempt:1",
+              target: "claude",
+              state: "running",
+              tool_calls: 2,
+              last_tool: { name: "Grep", status: "completed" },
+            },
+            "work:2": {
+              attempt: "attempt:2",
+              target: "codex",
+              state: "running",
+              tool_calls: 5,
+              plan: { completed: 1, total: 3, current: "Patch files" },
+            },
+          },
+        };
+      }
+      return {
+        work: body.work,
+        after: 6,
+        state: "running",
+        timeout: true,
+        progress: {
+          attempt: "attempt:w1",
+          target: "claude",
+          state: "running",
+          tool_calls: 6,
+          last_tool: { name: "Bash", title: "bun test", status: "in_progress" },
+          plan: { completed: 2, total: 4, current: "Run tests" },
+        },
+      };
+    }
+    if (op === "read") {
+      if (body.address === "artifact:full") {
+        return {
+          id: "artifact:full",
+          filename: "notes.md",
+          size: 18,
+          path: "/tmp/blobs/notes",
+          text: "# Notes\nAll green\n",
+          truncated: false,
+        };
+      }
+      if (body.address === "artifact:trunc") {
+        return {
+          id: "artifact:trunc",
+          filename: "large.log",
+          size: 1024,
+          path: "/tmp/blobs/large",
+          text: "first chunk",
+          bytes_read: 11,
+          next_offset: 11,
+          truncated: true,
+        };
+      }
+      return {
+        attempt: { id: "attempt:rd1", work: "work:rd1", target: "claude", state: "running", cwd: "/repo", goal: "Ship feature" },
+        progress: {
+          attempt: "attempt:rd1",
+          target: "claude",
+          state: "running",
+          tool_calls: 6,
+          last_tool: { name: "Bash", title: "bun test", status: "in_progress" },
+          plan: { completed: 2, total: 4, current: "Run tests" },
+        },
+        entries: [{ cursor: 1, work: "work:rd1", attempt: "attempt:rd1", room: "room:1", recipient: "local", kind: "message", text: "Starting", data: {}, time: "" }],
+        after: 1,
+      };
+    }
+    throw new Error(`Unexpected op ${op}`);
+  });
+
+  // 1. dispatch --worktree forwards worktree: true (and omits it without --worktree).
+  const wtDispatch = await daemon.runPiped(["dispatch", "fixture", "Isolated change", "--worktree"]);
+  expect(wtDispatch.status).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toMatchObject({ target: "fixture", goal: "Isolated change", worktree: true });
+
+  const plainDispatch = await daemon.runPiped(["dispatch", "fixture", "Plain change"]);
+  expect(plainDispatch.status).toBe(0);
+  expect(daemon.calls.at(-1)?.body.worktree).toBeUndefined();
+
+  // 2. targets --details forwards details: true and formats capabilities concisely on TTY with fallback.
+  const detailsJson = await daemon.runPiped(["targets", "--details"]);
+  expect(detailsJson.status).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toMatchObject({ details: true });
+  expect(JSON.parse(detailsJson.stdout)).toHaveLength(3);
+
+  const detailsTty = await (await daemon.spawnTty(["targets", "--details"])).finish();
+  expect(detailsTty.code).toBe(0);
+  expect(detailsTty.stdout).toContain("✓ claude (driver=claude, mcp=http, read-only=strict, model=claude-sonnet-4-6, effort=high)");
+  expect(detailsTty.stdout).toContain("✗ codex (driver=acp, mcp=stdio, read-only=commands_only)");
+  expect(detailsTty.stdout).toContain("✓ minimal");
+  expect(detailsTty.stdout).not.toContain("✓ minimal (");
+
+  const singleTargetTty = await (await daemon.spawnTty(["targets", "claude"])).finish();
+  expect(singleTargetTty.code).toBe(0);
+  expect(singleTargetTty.stdout).toContain("capabilities: driver=claude, mcp=http, read-only=strict");
+
+  // 3. archive --cleanup-worktree forwards cleanup_worktree: true.
+  const cleanArch = await daemon.runPiped(["archive", "work:wt-1", "--cleanup-worktree"]);
+  expect(cleanArch.status).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toEqual({ work: "work:wt-1", archived: true, cleanup_worktree: true });
+
+  // 4. post, answer, and resume forward --timeout MS and format waited notice / timeout+progress on TTY.
+  const postWaitedTty = await (await daemon.spawnTty(["post", "work:p1", "Add benchmarks", "--timeout", "5000"])).finish();
+  expect(postWaitedTty.code).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toEqual({ to: "work:p1", text: "Add benchmarks", timeout_ms: 5000 });
+  expect(postWaitedTty.stdout).toContain("[posted] -> work:p1 (cursor 10)");
+  expect(postWaitedTty.stdout).toContain("[submitted] work:p1 (submitted) · after 12");
+  expect(postWaitedTty.stdout).toContain("Updated report ready");
+  expect(postWaitedTty.stdout).toContain("artifact: summary.md (artifact:9)");
+
+  const postTimeoutTty = await (await daemon.spawnTty(["post", "work:p1", "Still running", "--timeout", "100"])).finish();
+  expect(postTimeoutTty.code).toBe(0);
+  expect(postTimeoutTty.stdout).toContain("[timeout] work:p1 (running) · after 10");
+  expect(postTimeoutTty.stdout).toContain("progress: 3 tools · last: Read: src/cli.ts (completed)");
+
+  const answerWaitedTty = await (await daemon.spawnTty(["answer", "input:9", "allow", "--timeout", "4000"])).finish();
+  expect(answerWaitedTty.code).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toEqual({
+    interaction: "input:9",
+    answer: { option: "allow", value: "allow" },
+    timeout_ms: 4000,
+  });
+  expect(answerWaitedTty.stdout).toContain("[answered] input:9");
+  expect(answerWaitedTty.stdout).toContain("[needs_input] work:a1 (needs_input) · after 16");
+  expect(answerWaitedTty.stdout).toContain("Confirm deploy?");
+  expect(answerWaitedTty.stdout).toContain("interaction: input:next-1");
+
+  const resumeWaitedTty = await (await daemon.spawnTty(["resume", "attempt:r1", "Finish up", "--timeout", "6000"])).finish();
+  expect(resumeWaitedTty.code).toBe(0);
+  expect(daemon.calls.at(-1)?.body).toEqual({ attempt: "attempt:r1", text: "Finish up", timeout_ms: 6000 });
+  expect(resumeWaitedTty.stdout).toContain("[resumed] attempt:r1 · work:r1 (after 22)");
+  expect(resumeWaitedTty.stdout).toContain("[submitted] work:r1 (submitted) · after 22");
+  expect(resumeWaitedTty.stdout).toContain("Resumed and finished");
+
+  // 5. TTY wait (single & multi-work timeout) and read display progress and inline artifact text.
+  const waitSingleTty = await (await daemon.spawnTty(["wait", "work:w1", "--timeout", "50"])).finish();
+  expect(waitSingleTty.code).toBe(0);
+  expect(waitSingleTty.stdout).toContain("[timeout] work:w1 (running) · after 6");
+  expect(waitSingleTty.stdout).toContain("  progress: 6 tools · last: Bash: bun test (in_progress) · plan 2/4: Run tests");
+
+  const waitMultiTty = await (await daemon.spawnTty(["wait", "work:1", "work:2", "--timeout", "50"])).finish();
+  expect(waitMultiTty.code).toBe(0);
+  expect(waitMultiTty.stdout).toContain("[timeout] work:1=running (after 4), work:2=running (after 8)");
+  expect(waitMultiTty.stdout).toContain("  progress (work:1): 2 tools · last: Grep (completed)");
+  expect(waitMultiTty.stdout).toContain("  progress (work:2): 5 tools · plan 1/3: Patch files");
+
+  const readWorkTty = await (await daemon.spawnTty(["read", "work:rd1"])).finish();
+  expect(readWorkTty.code).toBe(0);
+  expect(readWorkTty.stdout).toContain("[running] work:rd1 (attempt:rd1) · claude · /repo");
+  expect(readWorkTty.stdout).toContain("  progress: 6 tools · last: Bash: bun test (in_progress) · plan 2/4: Run tests");
+
+  const readArtifactFullTty = await (await daemon.spawnTty(["read", "artifact:full"])).finish();
+  expect(readArtifactFullTty.code).toBe(0);
+  expect(readArtifactFullTty.stdout).toContain("notes.md (artifact:full) · 18 bytes");
+  expect(readArtifactFullTty.stdout).toContain("# Notes\nAll green");
+  expect(readArtifactFullTty.stdout).not.toContain("[truncated");
+
+  const readArtifactTruncTty = await (await daemon.spawnTty(["read", "artifact:trunc"])).finish();
+  expect(readArtifactTruncTty.code).toBe(0);
+  expect(readArtifactTruncTty.stdout).toContain("large.log (artifact:trunc) · 1024 bytes");
+  expect(readArtifactTruncTty.stdout).toContain("first chunk");
+  expect(readArtifactTruncTty.stdout).toContain("… [truncated: 11 of 1024 bytes shown, next_offset=11]");
 });
