@@ -10,10 +10,15 @@ import {
   isApplePlatform,
   isPointerOutsideRect,
   parseStartupUrl,
+  projectName,
+  projectPath,
   readOnlyWarning,
   resolveParentLineage,
   selectionUrl,
+  shortenHome,
+  sortPermissionOptions,
   stripPrompt,
+  summarizeWorkspaceChanges,
   visibleWorks,
   type Pending,
   type Row,
@@ -53,6 +58,9 @@ test("web/board.ts transpiles cleanly for browser with zero runtime module impor
   const mod = await import(dataUrl);
   assert.equal(typeof mod.parseStartupUrl, "function");
   assert.equal(typeof mod.buildWorkTree, "function");
+  assert.equal(typeof mod.sortPermissionOptions, "function");
+  assert.equal(typeof mod.projectName, "function");
+  assert.equal(typeof mod.summarizeWorkspaceChanges, "function");
 });
 
 test("web/board.html satisfies CSP, modal dialog accessibility, overscroll CSS, and DOM ID contracts", async () => {
@@ -72,8 +80,34 @@ test("web/board.html satisfies CSP, modal dialog accessibility, overscroll CSS, 
     closeButtons: number;
   }[] = [];
   let styleText = "";
+  let worktreeCheckbox: { id: string | null; name: string | null; type: string | null; inForm: boolean } | undefined;
+  let worktreeLabelText = "";
+  let inDispatchForm = false;
 
   const rewriter = new HTMLRewriter()
+    .on("form#dispatch-form", {
+      element(el) {
+        inDispatchForm = true;
+        el.onEndTag(() => {
+          inDispatchForm = false;
+        });
+      },
+    })
+    .on("#worktree-field input#dispatch-worktree", {
+      element(el) {
+        worktreeCheckbox = {
+          id: el.getAttribute("id"),
+          name: el.getAttribute("name"),
+          type: el.getAttribute("type"),
+          inForm: inDispatchForm,
+        };
+      },
+    })
+    .on('#worktree-field label[for="dispatch-worktree"]', {
+      text(chunk) {
+        worktreeLabelText += chunk.text;
+      },
+    })
     .on("*", {
       element(el) {
         const id = el.getAttribute("id");
@@ -146,6 +180,18 @@ test("web/board.html satisfies CSP, modal dialog accessibility, overscroll CSS, 
   assert.match(styleText, /dialog:modal\s*\{[^}]*overscroll-behavior:\s*contain/);
   assert.match(styleText, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden/);
   assert.match(styleText, /dialog::backdrop\s*\{[^}]*overscroll-behavior:\s*contain/);
+
+  // Dispatch dialog isolated Git worktree checkbox accessibility & FormData wiring.
+  assert.deepEqual(worktreeCheckbox, {
+    id: "dispatch-worktree",
+    name: "worktree",
+    type: "checkbox",
+    inForm: true,
+  });
+  assert.equal(
+    worktreeLabelText.replace(/\s+/g, " ").trim(),
+    "Isolate in Git worktree (copies uncommitted files; keeps live checkout untouched)",
+  );
 
   // Every $("id") / $<...>("id") lookup in web/board.ts must exist in web/board.html or be created via h(..., { id }).
   const dynamicIds = new Set([...tsSource.matchAll(/\bid:\s*"([^"]+)"/g)].map(m => m[1]!));
@@ -301,14 +347,22 @@ test("ergonomic helpers: idle label, read-only warning, platform shortcuts, outs
 
   assert.equal(
     readOnlyWarning("agy", "read_only"),
-    "Note: agy refuses shell commands in read-only mode, but can still edit files without asking.",
+    "Note: agy refuses shell commands in read-only mode, but can still edit files without asking — or enable Git worktree isolation.",
   );
   assert.equal(
-    readOnlyWarning("openclaw", "read_only"),
-    "Note: openclaw refuses shell commands in read-only mode, but can still edit files without asking.",
+    readOnlyWarning("openclaw", "read_only", false),
+    "Note: openclaw refuses shell commands in read-only mode, but can still edit files without asking — or enable Git worktree isolation.",
   );
-  assert.equal(readOnlyWarning("agy", "ask"), null);
-  assert.equal(readOnlyWarning("claude", "read_only"), null);
+  assert.equal(
+    readOnlyWarning("agy", "read_only", true),
+    "Isolated Git worktree enabled: live project directory stays untouched.",
+  );
+  assert.equal(
+    readOnlyWarning("openclaw", "read_only", true),
+    "Isolated Git worktree enabled: live project directory stays untouched.",
+  );
+  assert.equal(readOnlyWarning("agy", "ask", true), null);
+  assert.equal(readOnlyWarning("claude", "read_only", true), null);
 
   assert.equal(isApplePlatform({ platform: "MacIntel" }), true);
   assert.equal(isApplePlatform({ userAgentData: { platform: "macOS" } }), true);
@@ -329,4 +383,84 @@ test("ergonomic helpers: idle label, read-only warning, platform shortcuts, outs
   const [goalOnly, trailer] = stripPrompt("Fix bug\n\nYour Agent Room assignment is work:123 (att:1)");
   assert.equal(goalOnly, "Fix bug");
   assert.match(trailer, /Your Agent Room assignment is/);
+});
+
+test("worktree lineage display, search matching, workspace diff summary, and multi-option permission sorting", () => {
+  const isolatedRow = makeRow({
+    id: "att:wt1",
+    work: "work:wt",
+    cwd: "/home/dev/.agent-room/worktrees/88f3c12a-9b10-4d0c-9f00-112233445566",
+    source_cwd: "/home/dev/git/agent-room",
+  });
+  const directRow = makeRow({
+    id: "att:dir1",
+    work: "work:dir",
+    cwd: "/home/dev/git/service-api",
+    source_cwd: null,
+  });
+
+  // Worktree tasks surface real source repo path/name rather than internal worktree UUID directory.
+  assert.equal(projectPath(isolatedRow), "/home/dev/git/agent-room");
+  assert.equal(projectName(isolatedRow), "agent-room");
+  assert.equal(shortenHome(projectPath(isolatedRow)), "~/git/agent-room");
+  assert.equal(projectPath(directRow), "/home/dev/git/service-api");
+  assert.equal(projectName(directRow), "service-api");
+
+  // Search filter matches source_cwd even when cwd is an isolated worktree UUID directory.
+  const { roots } = buildWorkTree([isolatedRow, directRow], [], new Set());
+  assert.deepEqual(
+    visibleWorks(roots, "all", "agent-room", new Set()).map(([w]) => w.id),
+    ["work:wt"],
+  );
+
+  // Submission workspace change summaries handle empty, diff_stat + untracked, and untracked-only payloads.
+  assert.equal(summarizeWorkspaceChanges(undefined), null);
+  assert.equal(summarizeWorkspaceChanges({ isolated: true, modified: [] }), null);
+
+  const singleUntracked = summarizeWorkspaceChanges({
+    isolated: true,
+    modified: ["test/new-flow.test.ts"],
+    diff_stat: "",
+  });
+  assert.deepEqual(singleUntracked, {
+    label: "1 changed file in isolated worktree",
+    detail: "test/new-flow.test.ts",
+  });
+
+  const mixedDiff = summarizeWorkspaceChanges({
+    isolated: true,
+    modified: ["web/board.ts", "test/new-flow.test.ts"],
+    diff_stat: " web/board.ts | 14 +++++++++++---\n 1 file changed, 11 insertions(+), 3 deletions(-)",
+  });
+  assert.equal(mixedDiff?.label, "2 changed files in isolated worktree");
+  assert.match(mixedDiff?.detail ?? "", /web\/board\.ts \| 14/);
+  assert.match(mixedDiff?.detail ?? "", /Added \/ untracked:\ntest\/new-flow\.test\.ts/);
+
+  // Multi-option permission sorting: unknown/missing kinds fall back to 99 (never -1 before allow_once),
+  // multiple allow_always options preserve order with standard .btn, only first allow_once gets .primary,
+  // and reject* options get .danger.
+  const sorted = sortPermissionOptions([
+    { optionId: "mystery", name: "Ask supervisor", kind: "custom_escalate" },
+    { optionId: "deny", name: "Deny", kind: "reject_once" },
+    { optionId: "allow_tool", name: "Always allow Edit", kind: "allow_always" },
+    { optionId: "allow_all", name: "Allow all tools for this attempt", kind: "allow_always" },
+    { optionId: "allow", name: "Allow once", kind: "allow_once" },
+    { optionId: "allow_alt", name: "Allow once (alt)", kind: "allow_once" },
+    { optionId: "untyped", name: "Untyped fallback" },
+    { optionId: "ban", name: "Always deny", kind: "reject_always" },
+  ]);
+
+  assert.deepEqual(
+    sorted.map(o => [o.optionId, o.buttonClass]),
+    [
+      ["allow", "btn primary"],
+      ["allow_alt", "btn"],
+      ["allow_tool", "btn"],
+      ["allow_all", "btn"],
+      ["deny", "btn danger"],
+      ["ban", "btn danger"],
+      ["mystery", "btn"],
+      ["untyped", "btn"],
+    ],
+  );
 });

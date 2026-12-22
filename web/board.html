@@ -197,6 +197,7 @@
     .chip .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
     .chip.path { font-family: var(--mono); font-size: 11px; max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
     .chip.mcp { font-family: var(--mono); font-size: 11px; color: var(--accent); border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); background: var(--accent-soft); }
+    .chip.worktree { font-family: var(--mono); font-size: 11px; color: var(--running); border-color: color-mix(in srgb, var(--running) 35%, var(--border)); background: color-mix(in srgb, var(--running) 10%, transparent); }
     .tabs { display: flex; gap: 2px; margin-bottom: -1px; overflow-x: auto; }
     .tabs button {
       border: 0; background: #0000; padding: 6px 12px 8px; color: var(--ink-2); font-size: 12px; border-bottom: 2px solid #0000;
@@ -288,6 +289,16 @@
     .card .head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 12px; font-weight: 650; color: var(--c); }
     .card .head time { margin-left: auto; font-weight: 400; color: var(--ink-3); font-size: 10.5px; }
     .card .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .actions .btn { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    .ws-changes { margin-top: 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg-1); font-size: 12px; overflow: hidden; }
+    .ws-changes > summary { list-style: none; cursor: pointer; padding: 6px 10px; display: flex; gap: 8px; align-items: center; color: var(--ink-2); font-weight: 520; }
+    .ws-changes > summary::-webkit-details-marker { display: none; }
+    .ws-changes > summary:hover { background: var(--bg-2); }
+    pre.ws-diff {
+      margin: 0; padding: 8px 10px; border-top: 1px solid var(--border); background: var(--bg-2); color: var(--ink-2);
+      font-size: 11.5px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow: auto;
+    }
+    pre.ws-diff code { background: none; border: 0; padding: 0; }
     .card .resolved { color: var(--ink-2); font-size: 12px; }
     .card pre.cmd { margin: 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink); background: var(--bg-2); padding: 8px 10px; border-radius: 6px; max-height: 220px; overflow-y: auto; }
     .divider { display: flex; align-items: center; gap: 10px; color: var(--ink-3); font-size: 11px; }
@@ -352,7 +363,7 @@
       width: 100%; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-1); padding: 6px 9px; outline: none; color: var(--ink);
     }
     .field input:focus, .field textarea:focus, .dlg input:focus, .dlg textarea:focus, .dlg select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-    dl.meta { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 6px 10px; margin: 0; font-size: 12px; }
+    dl.meta { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 6px 10px; margin: 0; font-size: 12px; }
     dl.meta dt { color: var(--ink-3); }
     dl.meta dd { margin: 0; overflow-wrap: anywhere; }
     dl.meta dd.mono { font-size: 11px; color: var(--ink-2); }
@@ -384,6 +395,10 @@
     .dlg .foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; color: var(--ink-3); font-size: 11.5px; }
     #dispatch-note { flex: 1; min-width: 0; }
     #dispatch-note.warn { color: var(--needs_input); font-weight: 520; }
+    #dispatch-note.ok { color: var(--submitted); font-weight: 520; }
+    .check-row { display: flex; align-items: center; gap: 8px; margin-top: -4px; }
+    .dlg .check-row input[type="checkbox"] { width: 14px; height: 14px; margin: 0; padding: 0; flex-shrink: 0; accent-color: var(--accent); cursor: pointer; }
+    .dlg .check-row label { display: inline; font-size: 12px; color: var(--ink); font-weight: 500; cursor: pointer; line-height: 1.4; }
     .mcp-group { display: grid; gap: 5px; font-size: 11.5px; color: var(--ink-2); font-weight: 520; }
     .mcp-pills { display: flex; flex-wrap: wrap; gap: 6px; }
     .dlg label.mcp-pill { display: inline-flex; align-items: center; position: relative; cursor: pointer; font-weight: 500; }
@@ -573,6 +588,10 @@
           </div>
           <datalist id="models"></datalist><datalist id="efforts"></datalist><datalist id="dirs"></datalist>
           <label id="cwd-label">Project directory<input name="cwd" list="dirs" placeholder="/path/to/project" class="mono" autocomplete="off" spellcheck="false" /></label>
+          <div class="check-row" id="worktree-field">
+            <input type="checkbox" id="dispatch-worktree" name="worktree" value="1" />
+            <label for="dispatch-worktree">Isolate in Git worktree <span class="muted">(copies uncommitted files; keeps live checkout untouched)</span></label>
+          </div>
           <div class="mcp-group" id="mcp-field" hidden>
             <span>Shared MCPs</span>
             <div class="mcp-pills" id="dispatch-mcps" role="group" aria-label="Shared MCP servers"></div>

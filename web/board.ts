@@ -1,6 +1,7 @@
 import type { Attempt, Receipt, State } from "../src/api.ts";
 
 export type Row = Pick<Attempt, "id" | "work" | "room" | "target" | "goal" | "state" | "cwd" | "parent" | "model" | "effort" | "permissions"> & {
+  source_cwd?: string | null;
   mcps?: string[];
   resumable: number; has_session: number; started: string | null; updated: string | null;
 };
@@ -32,6 +33,9 @@ export function rel(iso: string | null | undefined) {
 }
 const clock = (iso?: string | null) => iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
 const base = (path: string) => path.split("/").filter(Boolean).at(-1) ?? path;
+export const projectPath = (a: Pick<Row, "cwd" | "source_cwd">) => a.source_cwd || a.cwd;
+export const projectName = (a: Pick<Row, "cwd" | "source_cwd">) => base(projectPath(a));
+export const shortenHome = (path: string) => path.replace(/^\/(?:home|Users)\/[^/]+/, "~");
 const permissionLabel: Record<string, string> = { ask: "Ask me", read_only: "Read-only", allow_all: "Approve all" };
 
 export function parseStartupUrl(href: string, existingDirs: string[], fallbackWork?: string | null) {
@@ -89,7 +93,7 @@ export function buildWorkTree(attemptsList: Row[], pendingList: Pending[], archi
 
 export function filterMatches(w: Work, currentFilter: string, currentQuery: string): boolean {
   if (!currentQuery && currentFilter !== "archived" && currentFilter !== "input" && w.archived) return false;
-  const textOk = !currentQuery || [w.latest.goal, w.latest.target, w.latest.cwd, w.id, ...(w.latest.mcps ?? []), ...w.attempts.map(a => a.target)]
+  const textOk = !currentQuery || [w.latest.goal, w.latest.target, w.latest.source_cwd, w.latest.cwd, w.id, ...(w.latest.mcps ?? []), ...w.attempts.map(a => a.target)]
     .some(s => s?.toLowerCase().includes(currentQuery));
   const filterOk = currentFilter === "archived" ? w.archived
     : currentFilter === "all" || (currentFilter === "active" && active(w.rolled))
@@ -158,11 +162,61 @@ export function formatBytes(bytes?: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function readOnlyWarning(target: string, permissions: string): string | null {
+export function readOnlyWarning(target: string, permissions: string, worktree = false): string | null {
   if (permissions === "read_only" && (target === "agy" || target === "openclaw")) {
-    return `Note: ${target} refuses shell commands in read-only mode, but can still edit files without asking.`;
+    if (worktree) return "Isolated Git worktree enabled: live project directory stays untouched.";
+    return `Note: ${target} refuses shell commands in read-only mode, but can still edit files without asking — or enable Git worktree isolation.`;
   }
   return null;
+}
+
+export interface PermissionOption {
+  optionId: string;
+  name: string;
+  kind?: string;
+}
+
+const permissionKindOrder = ["allow_once", "allow_always", "reject_once", "reject_always"];
+
+export function sortPermissionOptions<T extends PermissionOption>(options: readonly T[]): (T & { buttonClass: string })[] {
+  const rank = (kind?: string) => {
+    const idx = kind ? permissionKindOrder.indexOf(kind) : -1;
+    return idx >= 0 ? idx : 99;
+  };
+  const sorted = options.toSorted((x, y) => rank(x.kind) - rank(y.kind));
+  let hasPrimary = false;
+  return sorted.map(o => {
+    let suffix = "";
+    if (o.kind === "allow_once" && !hasPrimary) {
+      suffix = " primary";
+      hasPrimary = true;
+    } else if (o.kind?.startsWith("reject")) {
+      suffix = " danger";
+    }
+    return { ...o, buttonClass: `btn${suffix}` };
+  });
+}
+
+export interface WorkspaceReport {
+  isolated?: boolean;
+  cwd?: string;
+  source_cwd?: string;
+  modified?: string[];
+  diff_stat?: string;
+}
+
+export function summarizeWorkspaceChanges(ws?: WorkspaceReport | null): { label: string; detail: string } | null {
+  const modified = Array.isArray(ws?.modified)
+    ? ws.modified.filter((f): f is string => typeof f === "string" && f.trim().length > 0)
+    : [];
+  if (!modified.length) return null;
+  const count = modified.length;
+  const label = `${count} changed ${count === 1 ? "file" : "files"} in isolated worktree`;
+  const diffStat = typeof ws?.diff_stat === "string" ? ws.diff_stat.trim() : "";
+  if (!diffStat) return { label, detail: modified.join("\n") };
+  const unlisted = modified.filter(f => !diffStat.includes(f));
+  const detail = unlisted.length ? `${diffStat}\n\nAdded / untracked:\n${unlisted.join("\n")}` : diffStat;
+  return { label, detail };
 }
 
 export function isApplePlatform(nav?: { platform?: string; userAgent?: string; userAgentData?: { platform?: string } }): boolean {
@@ -391,7 +445,7 @@ function bootBrowser() {
           w.rolled !== a.state && collapsed.has(w.id) ? h("span", { class: "rollup", style: `color: var(--${w.rolled})`, title: `A delegated task is ${glyphs[w.rolled][2].toLowerCase()}` }, glyphs[w.rolled][0]) : null,
           asks ? h("span", { class: "tag warn" }, `▲ ${asks}`) : null,
           w.archived ? h("span", { class: "tag" }, "archived") : null,
-          w.orphanedParent ? h("span", { class: "dir" }, "↳ archived parent") : h("span", { class: "dir", title: a.cwd }, base(a.cwd)),
+          w.orphanedParent ? h("span", { class: "dir" }, "↳ archived parent") : h("span", { class: "dir", title: projectPath(a) }, projectName(a)),
         ));
       for (let d = 1; d <= depth; d++) el.prepend(h("span", { class: "guide", style: `left:${d * 16 - 2}px` }));
       rowCache.set(w.id, { sig, el });
@@ -412,13 +466,17 @@ function bootBrowser() {
     renderTree();
   }
 
-  async function toggleArchive(workId: string, button?: HTMLButtonElement | null) {
+  async function toggleArchive(workId: string, button?: HTMLButtonElement | null, cleanupWorktree = false) {
     const w = works.get(workId);
     if (!w) return;
     const nextArchived = !w.archived;
     await run(button ?? null, async () => {
       try {
-        await api("/api/archive", { work: workId, archived: nextArchived });
+        await api("/api/archive", {
+          work: workId,
+          archived: nextArchived,
+          ...(cleanupWorktree && nextArchived ? { cleanup_worktree: true } : {}),
+        });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         if (!msg.includes("Unknown operation archive")) throw error;
@@ -507,7 +565,12 @@ function bootBrowser() {
       ["Agent", a.target], ["Model", a.model ?? "harness default"], ["Effort", a.effort ?? "default"],
       ["Permissions", permissionLabel[a.permissions] ?? a.permissions],
       ["Shared MCPs", mcps.length ? mcps.join(", ") : "none", mcps.length > 0],
-      ["Directory", h("span", { title: a.cwd }, a.cwd), true],
+      ...(a.source_cwd
+        ? [
+            ["Source directory", h("span", { title: a.source_cwd }, a.source_cwd), true] as [string, Node, boolean],
+            ["Worktree", h("span", { title: a.cwd }, a.cwd, copy(a.cwd, "Copy worktree path")), true] as [string, Node, boolean],
+          ]
+        : [["Directory", h("span", { title: a.cwd }, a.cwd), true] as [string, Node, boolean]]),
       ["Started", a.started ? new Date(a.started).toLocaleString() : "—"],
       ["Last activity", !a.updated ? "—" : rel(a.updated) === "now" ? "just now" : `${rel(a.updated)} ago`],
       ["Session", a.has_session ? (a.resumable ? "saved · resumable" : "saved") : "not started"],
@@ -555,7 +618,8 @@ function bootBrowser() {
       ...(a.effort ? [h("span", { class: "chip" }, `effort ${a.effort}`)] : []),
       h("span", { class: "chip" }, permissionLabel[a.permissions] ?? a.permissions),
       ...mcps.map(m => h("span", { class: "chip mcp", title: `Shared MCP server: ${m}` }, `mcp: ${m}`)),
-      h("span", { class: "chip path", title: a.cwd }, a.cwd.replace(/^\/home\/[^/]+/, "~")),
+      h("span", { class: "chip path", title: projectPath(a) }, shortenHome(projectPath(a))),
+      ...(a.source_cwd ? [h("span", { class: "chip worktree", title: a.cwd }, "isolated worktree")] : []),
       ...(w.archived ? [h("span", { class: "chip" }, "Archived")] : []),
     );
     const retryable = ["failed", "cancelled", "unknown"].includes(a.state);
@@ -700,23 +764,22 @@ function bootBrowser() {
     if (p.kind === "permission") {
       const stack = h("div", { class: "actions answer-stack" });
       const row = h("div", { class: "actions" });
-      const order = ["allow_once", "allow_always", "reject_once", "reject_always"];
-      const options = ((p.details?.options ?? []) as any[]).toSorted((x: any, y: any) => order.indexOf(x.kind) - order.indexOf(y.kind));
+      const options = sortPermissionOptions((p.details?.options ?? []) as PermissionOption[]);
       const noteInput = h("input", {
         type: "text", class: "perm-note", "aria-label": "Optional note",
         placeholder: "Optional note if rejecting (steers agent)…",
       }) as HTMLInputElement;
-      const submitOption = (o: any) => {
+      const submitOption = (o: PermissionOption) => {
         const note = noteInput.value.trim();
         void send(stack, { option: o.optionId, ...(note ? { note } : {}) });
       };
       for (const o of options) row.append(h("button", {
         type: "button",
-        class: `btn${o.kind === "allow_once" ? " primary" : o.kind?.startsWith("reject") ? " danger" : ""}`,
+        class: o.buttonClass,
         onclick: () => submitOption(o),
       }, o.name));
       noteInput.addEventListener("keydown", e => {
-        if (e.key !== "Enter") return;
+        if (e.key !== "Enter" || e.isComposing) return;
         e.preventDefault();
         const rejectOpt = options.find(o => o.kind?.startsWith("reject") || o.optionId === "deny" || o.optionId === "no");
         if (noteInput.value.trim() && rejectOpt) submitOption(rejectOpt);
@@ -1043,8 +1106,13 @@ function bootBrowser() {
         files.push(...artifacts);
         renderFiles();
         const same = String(data.text).trim() === lastText;
+        const wsSummary = summarizeWorkspaceChanges(data?.workspace);
         add(card("submitted", "submitted", "Submitted", time,
           same ? h("div", { class: "resolved" }, "The answer above was submitted.") : markdown(String(data.text), h("div", { class: "prose" })),
+          wsSummary ? h("details", { class: "ws-changes" },
+            h("summary", {}, h("span", { class: "chev", "aria-hidden": "true" }, "▶"), h("span", {}, wsSummary.label)),
+            h("pre", { class: "ws-diff", tabindex: 0 }, h("code", {}, wsSummary.detail)),
+          ) : null,
           h("div", { class: "actions" },
             h("button", { type: "button", class: "btn", onclick: (e: Event) => {
               const btn = e.currentTarget as HTMLElement;
@@ -1360,10 +1428,13 @@ function bootBrowser() {
   function syncDispatchNote(form: HTMLFormElement) {
     const target = (form.elements.namedItem("target") as HTMLSelectElement | null)?.value ?? "";
     const perms = (form.querySelector("input[name=permissions]:checked") as HTMLInputElement | null)?.value ?? "ask";
-    const warn = readOnlyWarning(target, perms);
+    const w = form.work.value ? works.get(form.work.value) : undefined;
+    const isolated = w ? Boolean(w.latest.source_cwd) : Boolean((form.elements.namedItem("worktree") as HTMLInputElement | null)?.checked);
+    const warn = readOnlyWarning(target, perms, isolated);
     const note = $("dispatch-note");
     note.textContent = warn ?? choiceNote;
-    note.classList.toggle("warn", Boolean(warn));
+    note.classList.toggle("warn", Boolean(warn) && !isolated);
+    note.classList.toggle("ok", Boolean(warn) && isolated);
   }
 
   function currentCheckedMcps(form: HTMLFormElement): string[] {
@@ -1399,7 +1470,7 @@ function bootBrowser() {
         const dialog = $<HTMLDialogElement>("dispatch");
         const form = $<HTMLFormElement>("dispatch-form");
         const w = form.work.value ? works.get(form.work.value) : undefined;
-        const activeDir = (form.cwd as HTMLInputElement).value.trim() || w?.latest.cwd || "";
+        const activeDir = (form.cwd as HTMLInputElement).value.trim() || (w ? projectPath(w.latest) : "");
         if (!dialog.open || activeDir !== trimmed) return;
         renderMcpPills([...new Set([...sharedMcps, ...discovered, ...dialogPrefilledMcps])], currentCheckedMcps(form));
       } catch {}
@@ -1463,12 +1534,14 @@ function bootBrowser() {
     selectEl.replaceChildren(...targets.map(name => h("option", { value: name }, name)));
     const preferred = from ? from.target : w ? targets.find(name => name !== w.latest.target) : localStorage.getItem("ar:target");
     if (preferred && targets.includes(preferred)) selectEl.value = preferred;
-    const dirs = [...new Set([...readJsonList("ar:dirs"), ...attempts.map(a => a.cwd)])].slice(0, 12);
+    const dirs = [...new Set([...readJsonList("ar:dirs"), ...attempts.map(a => projectPath(a))])].slice(0, 12);
     $("dirs").replaceChildren(...dirs.map(d => h("option", { value: d })));
     const cwd = form.cwd as HTMLInputElement;
     cwd.required = !w;
-    cwd.value = w ? "" : from?.cwd ?? dirs[0] ?? "";
-    cwd.placeholder = w ? `${w.latest.cwd} (inherited)` : "/path/to/project";
+    cwd.value = w ? "" : (from ? projectPath(from) : dirs[0] ?? "");
+    cwd.placeholder = w ? `${projectPath(w.latest)} (${w.latest.source_cwd ? "isolated worktree inherited" : "inherited"})` : "/path/to/project";
+    $("worktree-field").hidden = Boolean(w);
+    $<HTMLInputElement>("dispatch-worktree").checked = !w && Boolean(from?.source_cwd);
     const modelInput = form.elements.namedItem("model") as HTMLInputElement;
     const effortInput = form.elements.namedItem("effort") as HTMLInputElement;
     const goalInput = form.goal as HTMLTextAreaElement;
@@ -1484,7 +1557,7 @@ function bootBrowser() {
     }
     const preselectedMcps = from?.mcps ?? w?.latest.mcps ?? [];
     dialogPrefilledMcps = [...preselectedMcps];
-    const effectiveDir = cwd.value.trim() || w?.latest.cwd || "";
+    const effectiveDir = cwd.value.trim() || (w ? projectPath(w.latest) : "");
     const cachedDirMcps = effectiveDir ? (cwdMcpCache.get(effectiveDir) ?? []) : [];
     renderMcpPills([...new Set([...sharedMcps, ...cachedDirMcps, ...dialogPrefilledMcps])], preselectedMcps);
     if (effectiveDir) scheduleCwdMcpDiscovery(effectiveDir);
@@ -1526,7 +1599,7 @@ function bootBrowser() {
       void loadChoices((e.target as HTMLSelectElement).value);
     } else if (name === "model") {
       syncModelChoices(form);
-    } else if (name === "permissions") {
+    } else if (name === "permissions" || name === "worktree") {
       syncDispatchNote(form);
     } else if (name === "cwd") {
       scheduleCwdMcpDiscovery((e.target as HTMLInputElement).value);
@@ -1546,10 +1619,12 @@ function bootBrowser() {
     const includeMcps = !$("mcp-field").hidden || mcps.length > 0;
     const target = getStr("target"), goal = getStr("goal"), cwd = getStr("cwd"), work = getStr("work");
     const model = getStr("model"), effort = getStr("effort"), permissions = getStr("permissions");
+    const worktree = !work && fd.has("worktree");
     void run($("dispatch-send") as HTMLButtonElement, async () => {
       const receipt = await api<Receipt>("/api/dispatch", {
         target, goal, cwd: cwd || undefined, work: work || undefined,
         model: model || undefined, effort: effort || undefined, permissions: permissions || undefined,
+        ...(worktree ? { worktree: true } : {}),
         ...(includeMcps ? { mcps } : {}), timeout_ms: 0,
       });
       localStorage.setItem("ar:target", target);
@@ -1575,6 +1650,15 @@ function bootBrowser() {
         run: () => openDispatch(["failed", "cancelled", "unknown"].includes(a.state) ? { work: w.id, from: a } : { from: a }) }] : []),
       ...(archivable && w ? [{ group: "Actions", label: `${w.archived ? "Unarchive" : "Archive"} selected work`, hint: "⇧E",
         run: () => void toggleArchive(w.id) }] : []),
+      ...(archivable && w && !w.archived && w.latest.source_cwd ? [{
+        group: "Actions",
+        label: "Archive and clean up isolated worktree",
+        run: () => {
+          if (confirm("Archive this work and delete its isolated Git worktree directory?")) {
+            void toggleArchive(w.id, null, true);
+          }
+        },
+      }] : []),
       ...(a ? [{ group: "Actions", label: "Copy room ID", hint: a.room.replace(/^room:/, "").slice(0, 8),
         run: () => void copyText(a.room) }] : []),
       ...(a && !finished(a.state) ? [{ group: "Actions", label: `Cancel ${a.target}'s attempt`, hint: "⇧X", run: () => void cancel() }] : []),
