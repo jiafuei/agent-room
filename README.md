@@ -5,7 +5,7 @@ Ask one coding agent to work with another. For example, OpenCode can ask Antigra
 ## Prerequisites
 
 - [Bun](https://bun.com/) 1.4.4 or later. There is no build step.
-- At least one coding agent installed and signed in: OpenCode, AGY, or Claude Code.
+- At least one coding agent installed and signed in: OpenCode, AGY, Claude Code, or Codex CLI.
 
 ## 1. Install dependencies
 
@@ -56,6 +56,7 @@ To send tasks from an existing chat, add Agent Room to that app's tools using MC
 opencode mcp add --global agent_room -- "$PWD/src/cli.ts" mcp
 agy mcp add agent_room "$PWD/src/cli.ts" mcp
 claude mcp add --scope user agent_room -- "$PWD/src/cli.ts" mcp
+codex mcp add agent_room -- "$PWD/src/cli.ts" mcp
 ```
 
 For clients such as Cursor or Claude Desktop that read a `mcpServers` JSON file, add:
@@ -84,7 +85,7 @@ Room shares its entire MCP catalog with connected chats. Workers get a shared se
 ./src/cli.ts mcps <server-name>
 ```
 
-Room reads the user MCP configurations for OpenCode, AGY, Claude Code, Claude Desktop, and Cursor, plus project configurations in the caller's or dispatch's project directory. To include another config file globally, run `./src/cli.ts share /path/to/.mcp.json` once. Room remembers the path and rereads it when you list servers or launch a worker. It connects to each upstream on first use and closes idle connections after 30 minutes (`AGENT_ROOM_MCP_IDLE_MS`).
+Room reads the user MCP configurations for OpenCode, AGY, Codex (`config.toml`), Claude Code, Claude Desktop, and Cursor, plus project configurations in the caller's or dispatch's project directory. To include another config file globally, run `./src/cli.ts share /path/to/.mcp.json` once. Room remembers the path and rereads it when you list servers or launch a worker. It connects to each upstream on first use and closes idle connections after 30 minutes (`AGENT_ROOM_MCP_IDLE_MS`).
 
 Every room sees the same server names, but **each room has its own live MCP connections**. In OpenCode, ask **“Use Room's browser to fill in the draft. Then ask AGY to read it back without reloading the page.”** OpenCode's first `mcp_call` opens a connection for that chat's room. AGY shares it when the dispatch includes that server in `mcps`. Starting the same task in an unrelated chat opens a separate connection. Managed workers get the original MCP tool names; existing chats can use `mcp_list` and `mcp_call`.
 
@@ -98,7 +99,7 @@ Room separates connections, not external data. Two rooms can still edit the same
 
 - **In OpenCode** (supports automatic `wake` back into the originating chat):
   > Use Agent Room to ask AGY how to run the tests in `/path/to/your-project`. Bring the answer back to this chat when it's ready.
-- **In Claude Code, AGY, Cursor, or Claude Desktop** (no automatic wake into the originating chat): ask it to use `dispatch` (add `worktree: true` to isolate parallel edits in a Git worktree), which waits up to 30 seconds for the answer. If the worker is still running, `wait` returns live progress (active tool call, plan step, and elapsed/idle age); for multi-turn dialogue, pass `timeout_ms: 30000` on `post`, `answer`, or `resume` to send and wait in a single MCP call. If you close the chat early, the answer stays saved in the room.
+- **In Claude Code, Codex, AGY, Cursor, or Claude Desktop** (no automatic wake into the originating chat): ask it to use `dispatch` (add `worktree: true` to isolate parallel edits in a Git worktree), which waits up to 30 seconds for the answer. If the worker is still running, `wait` returns live progress (active tool call, plan step, and elapsed/idle age); for multi-turn dialogue, pass `timeout_ms: 30000` on `post`, `answer`, or `resume` to send and wait in a single MCP call. If you close the chat early, the answer stays saved in the room.
 
 ---
 
@@ -108,7 +109,8 @@ Room separates connections, not external data. Two rooms can still edit the same
 | --- | --- |
 | OpenCode V2 | Send and receive tasks. Replies can appear automatically in the chat that asked. Tested with 2.4.1. |
 | Antigravity CLI (AGY) | Send and receive tasks, ask questions, and delegate to another agent. Tested with 1.5.20. |
-| Claude Code | Send and receive tasks and answer a worker's questions from chat. Tested with 2.1.332. |
+| Claude Code | Send and receive tasks and answer a worker's questions from chat. Tested with 2.1.332 and 2.1.354. |
+| Codex CLI | Send and receive tasks (`codex app-server --stdio`), OS-enforced `read-only` sandbox, model/effort discovery, warm thread resume, and `.codex/config.toml` MCP discovery. Tested with 0.179.0. |
 | Claude Desktop | Configured to send tasks from chat, not to run as a worker. Not tested in the desktop app. |
 | Cursor CLI | Configured to send and receive tasks locally. Not live-tested. |
 | OpenClaw | Configured to run as a worker and return its final text. The worker has no Agent Room tools; it can't delegate or attach files. Not live-tested. |

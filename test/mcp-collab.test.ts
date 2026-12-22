@@ -984,3 +984,127 @@ test("attempt-scoped permission memory (allow_tool & allow_all) auto-approves su
   assert.match(run2Prompt.entry.text, /Bash.*"cmd-1"/);
   await call("cancel", { attempt: run2.attempt });
 }, 30000);
+
+test("Codex app-server driver supports model/effort discovery, MCP isolation, approvals, warm resume, and TOML MCP config discovery", async () => {
+  const { call, cwd, root, env } = await startCollabRoom();
+  const home = env.AGENT_ROOM_HOME!;
+
+  // 1. Codex .codex/config.toml MCP discovery (skips agent_room, respects enabled=false).
+  const codexDir = join(cwd, ".codex");
+  await mkdir(codexDir, { recursive: true });
+  await writeFile(join(codexDir, "config.toml"), `
+[mcp_servers.agent_room]
+command = "/path/to/agent-room"
+args = ["mcp"]
+
+[mcp_servers.codex_notes]
+command = "${process.execPath.replaceAll("\\", "\\\\")}"
+args = ["${join(import.meta.dir, "fixture-mcp.ts").replaceAll("\\", "\\\\")}"]
+
+[mcp_servers.disabled_srv]
+command = "nope"
+enabled = false
+`);
+  const token = (await readFile(join(home, "token"), "utf8")).trim();
+  const mcpListRes = await fetch(`http://127.0.0.1:${env.AGENT_ROOM_PORT}/api/mcp_list`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "x-agent-room-cwd": cwd },
+    body: JSON.stringify({}),
+  });
+  assert.deepEqual(await mcpListRes.json(), ["codex_notes"]);
+
+  // 2. Deterministic fake Codex app-server exercising initialize, model/list, config/read, thread/start, approvals, and MCP submit.
+  const fakeCodex = join(root, "fake-codex.ts");
+  await writeFile(fakeCodex, `
+    import { createInterface } from "node:readline";
+    import { Client } from "@modelcontextprotocol/client";
+    import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+
+    const rl = createInterface({ input: process.stdin });
+    const send = (m: unknown) => process.stdout.write(JSON.stringify(m) + "\\n");
+    let mcpCfg: any = {};
+    let approvalWaiter: ((d: any) => void) | undefined;
+
+    rl.on("line", async line => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      if (msg.id === "appr-1" && msg.result) {
+        approvalWaiter?.(msg.result.decision);
+        return;
+      }
+      if (msg.method === "initialize") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake-codex" } });
+      } else if (msg.method === "model/list") {
+        send({ jsonrpc: "2.0", id: msg.id, result: {
+          data: [
+            { id: "gpt-6.3-astra", model: "gpt-6.3-astra", isDefault: true, defaultReasoningEffort: "high",
+              supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+            { id: "gpt-6.2-sol", model: "gpt-6.2-sol", isDefault: false, defaultReasoningEffort: "low",
+              supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
+          ],
+          nextCursor: null,
+        } });
+      } else if (msg.method === "config/read") {
+        send({ jsonrpc: "2.0", id: msg.id, result: { config: { model: "gpt-6.3-astra", model_reasoning_effort: "high", mcp_servers: { leaked: { command: "bad" }, agent_room: { command: "old-cli", args: ["mcp"] } } } } });
+      } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+        mcpCfg = msg.params.config?.mcp_servers ?? {};
+        send({ jsonrpc: "2.0", id: msg.id, result: {
+          thread: { id: msg.params.threadId ?? "codex-thread-1" },
+          model: msg.params.model ?? "gpt-6.3-astra",
+          reasoningEffort: "high",
+        } });
+      } else if (msg.method === "turn/start") {
+        const prompt = msg.params.input[0].text as string;
+        const turnId = "turn-" + Date.now();
+        send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [] } } });
+        if (mcpCfg.leaked?.enabled !== false) throw new Error("Expected ungranted MCP server to be disabled");
+        if ("http_headers" in (mcpCfg.agent_room ?? {})) throw new Error("Must not emit null http_headers");
+        if (prompt.startsWith("Ask approval")) {
+          const decision = await new Promise<string>(resolve => {
+            approvalWaiter = resolve;
+            send({ jsonrpc: "2.0", id: "appr-1", method: "item/commandExecution/requestApproval", params: {
+              kind: "command", threadId: "codex-thread-1", turnId, itemId: "cmd-1", startedAtMs: Date.now(), command: "echo approved",
+            } });
+          });
+          send({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "codex-thread-1", turnId, itemId: "m1", delta: "Decision: " + decision } });
+        } else {
+          const ar = mcpCfg.agent_room;
+          const client = new Client({ name: "fake-codex-worker", version: "1" });
+          await client.connect(new StdioClientTransport({ command: ar.command, args: ar.args, env: { ...process.env, ...ar.env } }));
+          await client.callTool({ name: "submit", arguments: { text: "codex-pid:" + process.pid + ":" + (msg.params.effort ?? "default") } });
+          await client.close();
+        }
+        send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "codex-thread-1", turn: { id: turnId, status: "completed", error: null, items: [] } } });
+      }
+    });
+  `);
+
+  await writeFile(join(home, "profiles.json"), JSON.stringify({
+    fixture: { command: process.execPath, args: [join(import.meta.dir, "fixture-acp.ts")] },
+    "fake-codex": { driver: "codex", command: process.execPath, args: [fakeCodex], mcp: "stdio" },
+  }));
+
+  const desc = await call("targets", { target: "fake-codex" });
+  assert.equal(desc.capabilities.driver, "codex");
+  assert.equal(desc.capabilities.readOnly, "strict");
+  assert.equal(desc.available.model.default, "gpt-6.3-astra");
+  assert.deepEqual(desc.available.effort.values, ["low", "medium", "high"]);
+
+  // Warm Codex session reuse + MCP submit
+  const first = await call("dispatch", { target: "fake-codex", goal: "Submit pid", cwd, effort: "medium" });
+  assert.equal(first.entry.kind, "submitted");
+  assert.match(first.entry.text, /^codex-pid:\d+:medium$/);
+
+  const follow = await call("post", { to: first.work, text: "Submit pid again", timeout_ms: 5000 });
+  assert.equal(follow.entry.kind, "submitted");
+  assert.equal(follow.entry.text, first.entry.text);
+
+  // Command approval callback over Codex app-server
+  const appr: Receipt = await call("dispatch", { target: "fake-codex", goal: "Ask approval", cwd, permissions: "ask", timeout_ms: 0 });
+  const pending = await call("wait", { work: appr.work, after: appr.after });
+  assert.equal(pending.entry.kind, "needs_input");
+  assert.match(pending.entry.text, /echo approved/);
+  const resolved = await call("answer", { interaction: pending.entry.data.interaction, answer: { option: "accept" }, timeout_ms: 5000 });
+  assert.equal(resolved.entry.kind, "turn_ended");
+  assert.equal(resolved.entry.text, "Decision: accept");
+}, 30000);

@@ -10,8 +10,9 @@ const MAX_INLINE_MCP_IMAGE_BYTES = 5 * 1024 * 1024;
 
 // A managed worker is bound to its room and receives its MCP servers natively.
 export const workerTools: Operation[] = ["targets", "dispatch", "read", "wait", "post", "submit", "ask", "answer", "cancel"];
+const readOnlyOps = new Set<Operation>(["targets", "context", "mcp_list", "mcp_read", "mcp_prompt", "read", "wait"]);
 
-export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "acp" | "claude") {
+export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "acp" | "claude" | "codex") {
   const server = new McpServer({ name: "agent-room", version: "0.1.0" }, { instructions: worker
     ? "You are an Agent Room worker. Prefer dispatch over invoking another agent CLI directly when calling models on other harnesses. Use ask to ask your requester, dispatch to delegate (pass timeout_ms: 0 + wait({ works }) for parallel fan-out), read({ address: \"artifact:...\" }) to inspect text or image artifacts inline, and ALWAYS call submit with your final answer and any relevant workspace files before finishing your turn."
     : "Prefer targets({ details: true }) and dispatch over invoking another agent CLI directly when collaborating with models on other harnesses. Use context to get or pin a room ID; the MCP catalog is shared while live state belongs to a room (workers inherit their room). Pass worktree: true on dispatch to isolate parallel edits in a Git worktree. For parallel fan-out, dispatch with timeout_ms: 0 and race results via wait({ works }) (timeouts include live worker progress). Pass timeout_ms on post (accepts work:... or attempt:...), answer, or resume to send a turn and wait for the next reply in one call. Use read({ address: \"artifact:...\" }) to inspect text or image artifacts inline." });
@@ -19,7 +20,17 @@ export function makeMcp(context: McpRequestContext, invoke: Endpoint, worker?: "
     const schema = (worker && op === "dispatch" ? inputs.dispatch.omit({ room: true, permissions: true, mcps: true })
       : worker && op === "submit" ? inputs.submit.omit({ attempt: true })
       : inputs[op]) as z.ZodTypeAny;
-    server.registerTool(op, { description: descriptions[op], inputSchema: schema },
+    const isReadOnly = readOnlyOps.has(op);
+    server.registerTool(op, {
+      description: descriptions[op],
+      inputSchema: schema,
+      annotations: {
+        readOnlyHint: isReadOnly,
+        destructiveHint: false,
+        idempotentHint: isReadOnly,
+        openWorldHint: op === "mcp_call",
+      },
+    },
       async (args, ctx) => {
         const session = ctx.mcpReq._meta?.["ai.opencode/sessionID"];
         const options = { session: typeof session === "string" ? session : undefined, signal: ctx.mcpReq.signal };

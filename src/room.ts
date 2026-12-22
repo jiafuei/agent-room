@@ -24,7 +24,7 @@ function targetCapabilities(p: Profile) {
     driver: p.driver,
     mcp: p.mcp,
     canDelegate: p.mcp !== "none",
-    readOnly: (p.driver === "claude" || Object.keys(p.readOnlyEnv).length > 0) ? "strict" as const : "commands_only" as const,
+    readOnly: (p.driver === "claude" || p.driver === "codex" || Object.keys(p.readOnlyEnv).length > 0) ? "strict" as const : "commands_only" as const,
   };
 }
 

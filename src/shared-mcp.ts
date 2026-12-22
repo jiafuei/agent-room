@@ -28,10 +28,12 @@ function defaultFiles() {
   const user = homedir();
   const config = process.env.XDG_CONFIG_HOME ?? join(user, ".config");
   const openCode = process.env.OPENCODE_CONFIG_DIR ?? join(config, "opencode");
+  const codexHome = process.env.CODEX_HOME ?? join(user, ".codex");
   return [
     join(user, ".cursor/mcp.json"), join(config, "Claude/claude_desktop_config.json"),
     ...(process.platform === "darwin" ? [join(user, "Library/Application Support/Claude/claude_desktop_config.json")] : []),
     process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, ".claude.json") : join(user, ".claude.json"),
+    join(codexHome, "config.toml"),
     join(user, ".gemini/config/mcp_config.json"),
     join(openCode, "opencode.json"), join(openCode, "opencode.jsonc"),
     ...(process.env.OPENCODE_CONFIG ? [process.env.OPENCODE_CONFIG] : []),
@@ -51,8 +53,41 @@ function values(record: Record<string, string> = {}) {
 }
 
 function projectFiles(directory: string) {
-  return [".mcp.json", ".cursor/mcp.json", ".agents/mcp_config.json", "opencode.json", "opencode.jsonc",
+  return [".mcp.json", ".cursor/mcp.json", ".codex/config.toml", ".agents/mcp_config.json", "opencode.json", "opencode.jsonc",
     ".opencode/opencode.json", ".opencode/opencode.jsonc"].map(name => join(directory, name)).filter(file => existsSync(file));
+}
+
+function parseManifest(path: string, text: string): Manifest {
+  if (!text) return {};
+  if (!path.endsWith(".toml")) return Bun.JSONC.parse(text) as Manifest;
+  const raw = Bun.TOML.parse(text) as { mcp_servers?: Record<string, Record<string, unknown>> };
+  if (!raw.mcp_servers || typeof raw.mcp_servers !== "object") return {};
+  const mcpServers: Record<string, Definition> = {};
+  for (const [name, s] of Object.entries(raw.mcp_servers)) {
+    if (!s || typeof s !== "object") continue;
+    const headers: Record<string, string> = {};
+    if (s.http_headers && typeof s.http_headers === "object") {
+      for (const [k, v] of Object.entries(s.http_headers as Record<string, unknown>)) if (typeof v === "string") headers[k] = v;
+    }
+    if (s.env_http_headers && typeof s.env_http_headers === "object") {
+      for (const [k, v] of Object.entries(s.env_http_headers as Record<string, unknown>)) if (typeof v === "string") headers[k] = `\${${v}}`;
+    }
+    if (typeof s.bearer_token_env_var === "string" && s.bearer_token_env_var) {
+      headers.Authorization = `Bearer \${${s.bearer_token_env_var}}`;
+    }
+    mcpServers[name] = {
+      ...(typeof s.command === "string" || Array.isArray(s.command) ? { command: s.command as string | string[] } : {}),
+      ...(Array.isArray(s.args) ? { args: s.args.map(String) } : {}),
+      ...(typeof s.cwd === "string" ? { cwd: s.cwd } : {}),
+      ...(typeof s.url === "string" ? { url: s.url } : {}),
+      ...(s.env && typeof s.env === "object" ? { env: Object.fromEntries(Object.entries(s.env as Record<string, unknown>).map(([k, v]) => [k, String(v)])) } : {}),
+      ...(Object.keys(headers).length ? { headers } : {}),
+      ...(s.enabled === false || s.disabled === true ? { disabled: true } : {}),
+      ...(Array.isArray(s.enabled_tools) ? { enabledTools: s.enabled_tools.map(String) } : {}),
+      ...(Array.isArray(s.disabled_tools) ? { disabledTools: s.disabled_tools.map(String) } : {}),
+    };
+  }
+  return { mcpServers };
 }
 
 function isSelf(name: string, definition: Definition, directory: string) {
@@ -98,7 +133,7 @@ export class SharedMcp {
       try {
         const text = readFileSync(path, "utf8").trim();
         // AGY creates an empty file when it has no configured servers.
-        manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
+        manifest = parseManifest(path, text);
       } catch (error) {
         console.error(`Ignoring unreadable MCP config ${path}: ${error instanceof Error ? error.message : error}`);
         continue;
@@ -122,7 +157,7 @@ export class SharedMcp {
     if (file) {
       if (!isAbsolute(file)) throw new HttpError(400, "Specify the absolute path to the MCP config");
       const text = readFileSync(file, "utf8").trim();
-      const manifest: Manifest = (text ? Bun.JSONC.parse(text) : {}) as Manifest;
+      const manifest = parseManifest(file, text);
       const definitions = manifest.mcp?.servers ?? manifest.mcpServers;
       const local = projectDir ? manifest.projects?.[projectDir]?.mcpServers : undefined;
       if (!definitions && !local) throw new HttpError(400, `No mcp.servers or mcpServers in ${file}`);

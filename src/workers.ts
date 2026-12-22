@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { once } from "node:events";
 import { Writable, Readable } from "node:stream";
 import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { ClientApp, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk";
 import { HttpError, type JsonAnswer, type Worker, type WorkerHost } from "./api.ts";
 import type { Profile } from "./config.ts";
@@ -141,12 +142,62 @@ function isInvalidParamError(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === -32602;
 }
 
+async function fetchCodexDescribe(profile: Profile, requestedModel?: string): Promise<DescribeResult> {
+  const child = spawn(profile.command, profile.args, {
+    cwd: tmpdir(),
+    env: { ...process.env, ...profile.env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
+  const rpc = createCodexRpc(child);
+  try {
+    await rpc.request("initialize", { clientInfo: { name: "agent-room", title: "Agent Room", version: "0.1.0" }, capabilities: null });
+    rpc.notify("initialized");
+    const allModels: Array<{ id?: string; model: string; isDefault?: boolean; defaultReasoningEffort?: string; supportedReasoningEfforts?: Array<{ reasoningEffort: string }> }> = [];
+    let cursor: string | null = null;
+    do {
+      const page = await rpc.request("model/list", cursor ? { cursor } : {}) as { data?: typeof allModels; nextCursor?: string | null };
+      if (Array.isArray(page?.data)) allModels.push(...page.data);
+      cursor = page?.nextCursor ?? null;
+    } while (cursor);
+    const cfg = await rpc.request("config/read", {}).catch(() => ({})) as { config?: { model?: string; model_reasoning_effort?: string } };
+    const configuredModel = typeof cfg?.config?.model === "string" ? cfg.config.model : undefined;
+    const defaultModel = configuredModel ?? allModels.find(m => m.isDefault)?.model ?? allModels[0]?.model;
+    const targetModel = requestedModel ?? profile.model ?? defaultModel;
+    const found = targetModel ? allModels.find(m => m.model === targetModel || m.id === targetModel) : undefined;
+    if (requestedModel && allModels.length && !found) {
+      throw new HttpError(400, `Unknown Codex model: ${requestedModel}`);
+    }
+    const chosen = found ?? allModels.find(m => m.isDefault) ?? allModels[0];
+    const efforts = chosen?.supportedReasoningEfforts?.map(e => e.reasoningEffort).filter(Boolean) ?? [];
+    const configuredEffort = !requestedModel && typeof cfg?.config?.model_reasoning_effort === "string"
+      ? cfg.config.model_reasoning_effort
+      : undefined;
+    const defaultEffort = (configuredEffort && (!efforts.length || efforts.includes(configuredEffort)))
+      ? configuredEffort
+      : chosen?.defaultReasoningEffort;
+    return {
+      model: allModels.length ? { values: allModels.map(m => m.model), ...(defaultModel ? { default: defaultModel } : {}) } : undefined,
+      effort: efforts.length ? { values: efforts, ...(defaultEffort ? { default: defaultEffort } : {}) } : undefined,
+    };
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
+    throw new Error([String(error), stderr.trim()].filter(Boolean).join("\n"));
+  } finally {
+    rpc.close();
+    child.stdin.end();
+    await terminate(child);
+  }
+}
+
 async function fetchDescribe(profile: Profile, requestedModel?: string, attempt = 0): Promise<{ model?: Choices; effort?: Choices }> {
   if (profile.driver === "claude") return { model: {
       values: ["fable", "opus", "sonnet", "haiku", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"],
       hint: "Other full model IDs are also accepted.",
     },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
+  if (profile.driver === "codex") return fetchCodexDescribe(profile, requestedModel);
   const probeKey = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env]);
   const probe = await acquireProbe(probeKey, profile);
   clearTimeout(probe.idleTimer);
@@ -290,6 +341,7 @@ export async function startWorker(profile: Profile, host: WorkerHost, signal: Ab
   const { attempt, token, mcpUrl } = host;
   const env = { ...process.env, ...profile.env, ...(attempt.permissions === "read_only" ? profile.readOnlyEnv : {}), AGENT_ROOM_TOKEN: token };
   if (profile.driver === "claude") return claudeWorker(profile, host, env, signal);
+  if (profile.driver === "codex") return codexWorker(profile, host, env, signal);
 
   const child = spawn(profile.command, profile.args, { cwd: attempt.cwd, env, stdio: "pipe" });
   let stderr = "";
@@ -535,4 +587,340 @@ function claudeWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv
       return { text, stopReason };
     },
   };
+}
+
+type CodexRequestHandler = (method: string, params: any) => Promise<unknown>;
+type CodexNotificationHandler = (method: string, params: any) => void;
+
+function createCodexRpc(
+  child: ChildProcess,
+  onNotification?: CodexNotificationHandler,
+  onRequest?: CodexRequestHandler,
+) {
+  let nextId = 1;
+  let closed = false;
+  const pending = new Map<number | string, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+  const rl = createInterface({ input: child.stdout! });
+  const write = (payload: unknown) => {
+    if (!closed && child.stdin && !child.stdin.destroyed) {
+      child.stdin.write(JSON.stringify(payload) + "\n");
+    }
+  };
+  rl.on("line", line => {
+    if (!line.trim()) return;
+    let msg: any;
+    try { msg = JSON.parse(line); }
+    catch { return; }
+    if (msg.id !== undefined && msg.method === undefined) {
+      const waiter = pending.get(msg.id);
+      if (!waiter) return;
+      pending.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+      else waiter.resolve(msg.result);
+      return;
+    }
+    if (typeof msg.method === "string" && msg.id !== undefined) {
+      if (!onRequest) {
+        write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `Unsupported request ${msg.method}` } });
+        return;
+      }
+      void onRequest(msg.method, msg.params).then(
+        result => write({ jsonrpc: "2.0", id: msg.id, result }),
+        error => write({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } }),
+      );
+      return;
+    }
+    if (typeof msg.method === "string") {
+      onNotification?.(msg.method, msg.params);
+    }
+  });
+  const failAll = (reason: string) => {
+    for (const [, waiter] of pending) waiter.reject(new Error(reason));
+    pending.clear();
+  };
+  child.once("close", (code, sig) => failAll(`Codex app-server exited (${code ?? sig ?? "closed"})`));
+  child.once("error", err => failAll(String(err)));
+  return {
+    request(method: string, params: unknown): Promise<any> {
+      if (closed) return Promise.reject(new Error("Codex RPC closed"));
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        write({ jsonrpc: "2.0", id, method, params });
+      });
+    },
+    notify(method: string, params?: unknown) {
+      write(params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params });
+    },
+    close() {
+      closed = true;
+      rl.close();
+      failAll("Codex RPC closed");
+    },
+  };
+}
+
+function codexItemStatus(status: string | undefined): string {
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "declined") return "failed";
+  return "in_progress";
+}
+
+async function codexWorker(profile: Profile, host: WorkerHost, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<Worker> {
+  const { attempt, token, mcpUrl } = host;
+  const cliPath = fileURLToPath(new URL("./cli.ts", import.meta.url));
+  const child = spawn(profile.command, profile.args, { cwd: attempt.cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", part => { stderr = (stderr + part).slice(-4000); });
+  await once(child, "spawn");
+
+  let threadId: string | undefined;
+  let activeTurnId: string | undefined;
+  let inTurn = false;
+  let text = "";
+  let streamedText = false;
+  const lastTool = new Map<string, string>();
+  let turnWaiter: { turnId?: string; resolve: (v: { stopReason: string }) => void; reject: (e: Error) => void } | undefined;
+
+  const traceTool = (payload: { id: string; name: string; kind?: string; title: string; status: string; detail?: string }) => {
+    const sig = JSON.stringify(payload);
+    if (lastTool.get(payload.id) === sig) return;
+    lastTool.set(payload.id, sig);
+    host.trace("tool", payload);
+  };
+
+  const handleItem = (item: any, completed: boolean) => {
+    if (!item || typeof item !== "object" || typeof item.type !== "string") return;
+    if (item.type === "agentMessage" && completed && typeof item.text === "string" && item.text) {
+      text = item.text;
+      if (!streamedText) host.trace("text", item.text);
+      return;
+    }
+    if (item.type === "commandExecution") {
+      const cmdLine = String(item.command ?? "").split("\n")[0] ?? "";
+      const title = cmdLine ? `Bash: ${cmdLine}`.slice(0, 100) : "Bash";
+      const detail = capDetail([item.command, completed ? item.aggregatedOutput : ""].filter(Boolean).join("\n\n"));
+      traceTool({
+        id: String(item.id), name: "Bash", kind: "execute", title,
+        status: codexItemStatus(completed ? item.status ?? "completed" : "inProgress"),
+        ...(detail ? { detail } : {}),
+      });
+    } else if (item.type === "fileChange") {
+      const paths = Array.isArray(item.changes) ? item.changes.map((c: any) => c?.path).filter(Boolean) : [];
+      const title = paths.length ? `Patch ${paths.join(", ")}`.slice(0, 100) : "Patch files";
+      traceTool({
+        id: String(item.id), name: "Patch", kind: "edit", title,
+        status: codexItemStatus(completed ? item.status ?? "completed" : "inProgress"),
+      });
+    } else if (item.type === "mcpToolCall") {
+      const server = String(item.server ?? "mcp");
+      const tool = String(item.tool ?? "tool");
+      const name = `mcp__${server}__${tool}`;
+      const errMsg = item.error?.message ? String(item.error.message) : undefined;
+      const detail = errMsg ? capDetail(errMsg) : formatJsonDetail(item.arguments);
+      traceTool({
+        id: String(item.id), name, title: `${server} ${tool}`.slice(0, 100),
+        status: codexItemStatus(completed ? item.status ?? (item.error ? "failed" : "completed") : "inProgress"),
+        ...(detail ? { detail } : {}),
+      });
+    }
+  };
+
+  const rpc = createCodexRpc(
+    child,
+    (method, params) => {
+      if (method === "item/agentMessage/delta" && typeof params?.delta === "string") {
+        streamedText = true;
+        text += params.delta;
+        host.trace("text", params.delta);
+      } else if ((method === "item/reasoning/summaryTextDelta" || method === "item/reasoning/textDelta") && typeof params?.delta === "string") {
+        host.trace("thought", params.delta);
+      } else if (method === "turn/plan/updated" && Array.isArray(params?.plan)) {
+        host.trace("plan", params.plan.map((p: any) => ({
+          content: String(p.step ?? ""),
+          status: p.status === "inProgress" ? "in_progress" : String(p.status ?? "pending"),
+        })));
+      } else if (method === "item/started") {
+        handleItem(params?.item, false);
+      } else if (method === "item/completed") {
+        handleItem(params?.item, true);
+      } else if (method === "turn/completed" && turnWaiter) {
+        const turn = params?.turn;
+        if (turnWaiter.turnId && turn?.id && turn.id !== turnWaiter.turnId) return;
+        const waiter = turnWaiter;
+        turnWaiter = undefined;
+        if (turn?.status === "failed") {
+          waiter.reject(new Error(turn?.error?.message ?? "Codex turn failed"));
+        } else {
+          waiter.resolve({ stopReason: turn?.status === "interrupted" ? "cancelled" : "end_turn" });
+        }
+      }
+    },
+    async (method, params) => {
+      if (method === "item/commandExecution/requestApproval" || method === "execCommandApproval") {
+        const cmd = Array.isArray(params?.command) ? params.command.join(" ") : String(params?.command ?? "");
+        const question = cmd ? `Codex wants to run: ${cmd}` : "Allow Codex command execution?";
+        const ans = await host.ask("permission", question, {
+          options: [
+            { optionId: "accept", name: "Allow once", kind: "allow_once" },
+            { optionId: "acceptForSession", name: "Allow for session", kind: "allow_always" },
+            { optionId: "decline", name: "Deny", kind: "reject_once" },
+          ],
+          tool: { name: "Bash", kind: "execute", input: { command: cmd, cwd: params?.cwd } },
+        }, signal);
+        const opt = String(ans.option);
+        if (method === "execCommandApproval") {
+          const note = typeof ans.note === "string" && ans.note.trim() ? ans.note.trim() : "Declined by user";
+          return { decision: opt === "acceptForSession" ? "approved_for_session" : opt === "accept" ? "approved" : { denied: { rejection: note } } };
+        }
+        return { decision: opt === "acceptForSession" ? "acceptForSession" : opt === "accept" ? "accept" : "decline" };
+      }
+      if (method === "item/fileChange/requestApproval" || method === "applyPatchApproval") {
+        const files = params?.fileChanges && typeof params.fileChanges === "object" ? Object.keys(params.fileChanges).join(", ") : "";
+        const question = files ? `Codex wants to modify: ${files}` : (params?.reason ? `Codex file change: ${params.reason}` : "Allow Codex file changes?");
+        const ans = await host.ask("permission", question, {
+          options: [
+            { optionId: "accept", name: "Allow once", kind: "allow_once" },
+            { optionId: "acceptForSession", name: "Allow for session", kind: "allow_always" },
+            { optionId: "decline", name: "Deny", kind: "reject_once" },
+          ],
+          tool: { name: "Patch", kind: "edit", input: params },
+        }, signal);
+        const opt = String(ans.option);
+        if (method === "applyPatchApproval") {
+          const note = typeof ans.note === "string" && ans.note.trim() ? ans.note.trim() : "Declined by user";
+          return { decision: opt === "acceptForSession" ? "approved_for_session" : opt === "accept" ? "approved" : { denied: { rejection: note } } };
+        }
+        return { decision: opt === "acceptForSession" ? "acceptForSession" : opt === "accept" ? "accept" : "decline" };
+      }
+      if (method === "item/tool/requestUserInput" && Array.isArray(params?.questions)) {
+        const answers: Record<string, { answers: string[] }> = {};
+        for (const q of params.questions) {
+          const choices = Array.isArray(q.options) ? q.options.map((o: any) => String(o.label)) : undefined;
+          const ans = await host.ask("question", String(q.question ?? q.header ?? "Input needed"), choices?.length ? { choices } : {}, signal);
+          answers[String(q.id)] = { answers: [String(ans.value ?? "")] };
+        }
+        return { answers };
+      }
+      if (method === "mcpServer/elicitation/request") {
+        // Codex sends MCP tool-call approval prompts over elicitation; Agent Room's own tools are always allowed.
+        const schemaProps = params?.requestedSchema?.properties;
+        if (params?.serverName === "agent_room" && !(schemaProps && typeof schemaProps === "object" && "option" in schemaProps)) {
+          return { action: "accept", content: {}, _meta: null };
+        }
+        if (params?.mode !== "form" && params?.mode !== "openai/form" && params?.mode !== "openaiForm") {
+          return { action: "decline", content: null, _meta: null };
+        }
+        const answer = await host.ask("form", String(params.message ?? "Input needed"), { schema: params.requestedSchema }, signal);
+        return { action: "accept", content: answer, _meta: null };
+      }
+      throw new Error(`Unsupported Codex request: ${method}`);
+    },
+  );
+
+  child.once("close", () => {
+    if (turnWaiter) {
+      const waiter = turnWaiter;
+      turnWaiter = undefined;
+      waiter.reject(new Error(stderr.trim() || "Codex app-server exited during turn"));
+    }
+    host.disconnected();
+  });
+
+  let closing: Promise<void> | undefined;
+  function close() {
+    return closing ??= (async () => {
+      if (inTurn && threadId && activeTurnId) {
+        await Promise.race([rpc.request("turn/interrupt", { threadId, turnId: activeTurnId }).catch(() => {}), Bun.sleep(500)]);
+      }
+      rpc.close();
+      child.stdin.end();
+      await terminate(child);
+    })();
+  }
+  signal.addEventListener("abort", () => void close(), { once: true });
+
+  try {
+    signal.throwIfAborted();
+    await rpc.request("initialize", { clientInfo: { name: "agent-room", title: "Agent Room", version: "0.1.0" }, capabilities: null });
+    rpc.notify("initialized");
+
+    const cfg = await rpc.request("config/read", {}).catch(() => ({})) as { config?: { mcp_servers?: Record<string, unknown> } };
+    const existingMap = (cfg?.config?.mcp_servers ?? {}) as Record<string, Record<string, unknown>>;
+    const mcpServers: Record<string, unknown> = Object.fromEntries(
+      Object.keys(existingMap).map(n => [n, { enabled: false }]),
+    );
+    if (profile.mcp !== "none") {
+      const portStr = new URL(mcpUrl).port;
+      for (const { name, url } of mcpEndpoints(host)) {
+        const hasExistingUrl = typeof existingMap[name]?.url === "string";
+        const hasExistingCommand = typeof existingMap[name]?.command === "string" || Array.isArray(existingMap[name]?.command);
+        const useHttp = hasExistingUrl || (profile.mcp === "http" && !hasExistingCommand);
+        mcpServers[name] = useHttp
+          ? { enabled: true, url, bearer_token_env_var: "AGENT_ROOM_TOKEN" }
+          : {
+              enabled: true,
+              command: process.execPath,
+              args: [cliPath, "mcp", ...(name === "agent_room" ? [] : [name])],
+              env: { AGENT_ROOM_TOKEN: token, AGENT_ROOM_PORT: portStr },
+            };
+      }
+    }
+
+    const sandbox = attempt.permissions === "read_only" ? "read-only"
+      : attempt.permissions === "allow_all" ? "danger-full-access"
+      : "workspace-write";
+    const approvalPolicy = attempt.permissions === "ask" ? "untrusted" : "never";
+
+    const threadRes = attempt.session
+      ? await rpc.request("thread/resume", {
+          threadId: attempt.session, excludeTurns: true, cwd: attempt.cwd,
+          ...(attempt.model ? { model: attempt.model } : {}),
+          sandbox, approvalPolicy, config: { mcp_servers: mcpServers },
+        })
+      : await rpc.request("thread/start", {
+          cwd: attempt.cwd,
+          ...(attempt.model ? { model: attempt.model } : {}),
+          sandbox, approvalPolicy, config: { mcp_servers: mcpServers },
+        });
+
+    threadId = String(threadRes?.thread?.id ?? attempt.session);
+    host.bindSession(threadId);
+    host.settings(
+      typeof threadRes?.model === "string" ? threadRes.model : attempt.model,
+      attempt.effort ?? (typeof threadRes?.reasoningEffort === "string" ? threadRes.reasoningEffort : null),
+    );
+
+    return {
+      canDetach: true,
+      keepWarm: true,
+      close,
+      async turn(prompt) {
+        text = "";
+        streamedText = false;
+        inTurn = true;
+        const done = Promise.withResolvers<{ stopReason: string }>();
+        turnWaiter = { resolve: done.resolve, reject: done.reject };
+        try {
+          const started = await rpc.request("turn/start", {
+            threadId,
+            input: [{ type: "text", text: prompt, text_elements: [] }],
+            ...(attempt.model ? { model: attempt.model } : {}),
+            ...(attempt.effort ? { effort: attempt.effort } : {}),
+          });
+          activeTurnId = started?.turn?.id;
+          if (turnWaiter) turnWaiter.turnId = activeTurnId;
+          const { stopReason } = await done.promise;
+          return { text, stopReason };
+        } finally {
+          inTurn = false;
+          activeTurnId = undefined;
+          turnWaiter = undefined;
+        }
+      },
+    };
+  } catch (error) {
+    await close();
+    throw new Error([String(error), stderr.trim()].filter(Boolean).join("\n"));
+  }
 }

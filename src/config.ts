@@ -13,7 +13,7 @@ export const logPath = join(home, "daemon.log");
 export const lockPath = join(home, "daemon.lock");
 export const profilesPath = join(home, "profiles.json");
 export const profile = z.object({
-  driver: z.enum(["acp", "claude"]).default("acp"),
+  driver: z.enum(["acp", "claude", "codex"]).default("acp"),
   command: z.string(), args: z.array(z.string()).default([]),
   authMethod: z.string().optional(), mcp: z.enum(["http", "stdio", "none"]).default("http"),
   model: z.string().optional(), effort: z.string().optional(),
@@ -33,6 +33,7 @@ export function profiles(): Record<string, Profile> {
     opencode: { command: "opencode", args: ["acp"],
       readOnlyEnv: { OPENCODE_CONFIG_CONTENT: JSON.stringify({ permission: { edit: "deny", bash: "deny" } }) } },
     claude: { command: "claude", driver: "claude", env: { CLAUDE_CODE_ENTRYPOINT: "agent-room" } },
+    codex: { command: "codex", args: ["app-server", "--stdio"], driver: "codex", mcp: "stdio" },
     cursor: { command: "agent", args: ["acp"], authMethod: "cursor_login", mcp: "stdio" },
     openclaw: { command: "openclaw", args: ["acp"], mcp: "none" },
   };
