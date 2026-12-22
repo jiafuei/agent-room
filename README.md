@@ -19,18 +19,17 @@ CLI and MCP commands auto-start the background daemon automatically on first use
 
 ## 2. Get your first reply
 
-From the Agent Room directory, open the board:
+From the Agent Room directory (or any project directory), open the board:
 
 ```sh
-pwd
 ./src/cli.ts board
 ```
 
-1. In the board (pass `--print` to only print `http://127.0.0.1:47198/` without opening a browser), choose **Dispatch** (or press <kbd>N</kbd>).
-2. Pick an agent you're signed in to. For the project path, paste the directory printed by `pwd`. The agent works directly in that directory. Leave **Model** and **Effort** empty to use the agent's defaults.
-3. Enter **“How do I run the tests in this repository?”** and click **Dispatch**. Answer any permission request on the board, or choose **Read-only** or **Approve all** under **Permissions** before dispatching. The agent's reply streams into the task's timeline as it works.
+1. In the board (pass `--print` to only print the URL without opening a browser, or `--cwd /path/to/project` to prefill another directory), choose **Dispatch** (or press <kbd>N</kbd>).
+2. Pick an agent you're signed in to. **Project directory** is pre-filled from the terminal directory that opened the board. Leave **Model** and **Effort** empty to use the agent's defaults, and optionally toggle any **Shared MCPs** discovered for that project.
+3. Enter **“How do I run the tests in this repository?”** and click **Dispatch**. Answer any permission request on the board (with an optional steering note when rejecting), or choose **Read-only** or **Approve all** under **Permissions** before dispatching. The agent's reply streams into the task's timeline as it works.
 
-The board lists each task on the left, with delegated tasks nested under the task that dispatched them. The middle pane streams the selected task live: the agent's text, collapsed thinking and tool calls, its plan, and a card for each question, permission request and submission. The box at the bottom sends a follow-up, or hands the task off to another agent once it has finished. Questions from every task collect at the top of the right pane. Press <kbd>Ctrl</kbd>+<kbd>K</kbd> for commands, or <kbd>?</kbd> for keyboard shortcuts.
+The board lists each task on the left, with delegated tasks nested under the task that dispatched them, and syncs the selected task and attempt to the URL (`?work=…&attempt=…`) for Back/Forward navigation. The middle pane streams the selected task live: parent lineage breadcrumbs, the agent's text, collapsed thinking and expandable tool calls, its plan, inline text/Markdown/image artifact previews, and cards for questions, permission requests, unsubmitted turn recovery (**Accept as submission** / **Ask to submit**), and submissions. The box at the bottom sends a follow-up, or hands the task off to another agent once it has finished. Questions from every task collect at the top of the right pane alongside the copyable Room ID. Archive finished work with <kbd>Shift</kbd>+<kbd>E</kbd>, press <kbd>Ctrl</kbd>+<kbd>K</kbd> (<kbd>⌘K</kbd> on macOS) for commands, or <kbd>?</kbd> for keyboard shortcuts.
 
 ### Prefer the terminal?
 
@@ -40,10 +39,11 @@ From the same directory, run the following. Replace `agy` with `claude` or `open
 ./src/cli.ts dispatch agy 'How do I run the tests in this repository?' --read-only
 ```
 
-`dispatch` waits until the agent submits, fails or asks a question, then prints the result. `work` identifies the task, `attempt` identifies this agent's run, `entry` holds the answer or question, and `after` marks your place in the replies. Ctrl-C stops waiting but not the agent. To pick up again, for example after answering a question, run `wait` with **your** values:
+In an interactive terminal, `dispatch` streams live progress (`Thinking…`, tool calls, plan steps on stderr; reply text on stdout) and prompts inline for permissions, questions, and forms until the worker finishes. Pass `--no-live` to suppress live streaming, `--no-prompt` to stop on `needs_input`, or `--json` (automatic when piped) for structured JSON receipts (`work`, `attempt`, `entry`, `after`). Ctrl-C stops waiting without stopping the agent. To pick up again—or watch several parallel tasks at once—run `wait`:
 
 ```sh
 ./src/cli.ts wait work:abc --after 12
+./src/cli.ts wait work:abc work:def
 ```
 
 You can switch to the board at any point. To use a different project, add `--cwd /path/to/project` to `dispatch`. `--read-only` refuses file edits and shell commands; `--allow-all` approves every permission request the agent makes. Omit both to answer each request with `answer` or on the board.
@@ -121,9 +121,10 @@ Agent Room runs workers on your workstation. See the [design document](docs/desi
 
 Run `/path/to/agent-room/src/cli.ts --help` for the full command list (or see [`src/cli.ts`](src/cli.ts)):
 
-- **Handoff to another agent:** `dispatch claude 'Review that finding.' --work <work-id>` keeps the original requester, mailbox, and workspace.
-- **Follow-up message:** `post <attempt-id> 'Check Windows line endings too.'` sends another turn to an active, idle or submitted worker. A submitted worker continues its saved session and submits a new answer, if its harness can resume sessions.
-- **Answer prompts:** `answer <input-id> <option-id>` for permissions (use an `optionId` from `entry.data.options`), or pass a quoted JSON object for forms.
+- **Handoff to another agent:** `dispatch claude 'Review that finding.' --work <work-id>` keeps the original requester, mailbox, shared MCPs, and workspace, and inlines a bounded summary of the prior attempt's output (including for `mcp: "none"` targets).
+- **Follow-up message or unsubmitted promotion:** `post <attempt-id> 'Check Windows line endings too.'` sends another turn to an active, idle or submitted worker. If a worker ends its turn in `idle` without calling `submit`, `accept <attempt-id>` promotes its reply to `submitted`.
+- **Answer prompts:** `answer <input-id> <option-id>` for permissions (append `: <note>`, e.g. `"deny: use test db"`, to steer a rejected call), or pass a quoted JSON object for forms (`join <attempt-id>` also prompts inline on a TTY).
+- **Archive finished work:** `archive <work-id>` and `unarchive <work-id>` hide or restore work trees on the board.
 - **Model and effort:** `--model <id>` and `--effort <level>` take the harness's own values. `targets opencode` shows defaults and effort choices (use `targets opencode --model <id>` or MCP `{"target":"opencode","model":"<id>"}` to inspect model-specific effort choices). It lists model IDs if there are 20 or fewer; otherwise it shows the count. Search with `targets opencode --query opus` (MCP: `{"target":"opencode","query":"opus"}`). Search ignores case and returns up to 20 matching IDs. Without the flags, the attempt uses the profile's `model` and `effort`, then the harness default. The attempt records the model and effort the session actually used. ACP harnesses that don't offer the setting fail the attempt.
 - **Permissions:** `--read-only` approves reads and searches and refuses edits and commands without asking. Claude and OpenCode are fully read-only; AGY can still edit files without asking. `--allow-all` approves every request. Without either, each request goes to you. Workers' calls to Agent Room's own tools are always approved.
 - **Permission history:** `read` hides permission requests and approvals; add `--permissions` to include them.
@@ -140,11 +141,11 @@ Run `/path/to/agent-room/src/cli.ts --help` for the full command list (or see [`
 | `mcp_list`, `mcp_share` | List shared servers, inspect one server's tools, prompts and resources, or publish another config from an originating chat. |
 | `mcp_call`, `mcp_read`, `mcp_prompt` | Call a tool, read a resource by URI, or get a named prompt on the shared connection. |
 | `dispatch` | Start work (or a new attempt on existing `--work`). Top-level MCP calls require an absolute `cwd`. Optional `model`, `effort`, `permissions` and `mcps`. |
-| `read`, `wait` | Read entries by ID/address (up to 100 entries + cursor), or wait for the next notice. `dispatch` already waits up to `timeout_ms` (30 s by default, 0 to return at once), so call `wait` only if it returns without an `entry`. |
+| `read`, `wait` | Read entries by ID/address (up to 100 entries + cursor), or wait for the next notice on a single `work` or across parallel `works: [{ work, after }]`. `dispatch` already waits up to `timeout_ms` (30 s by default, 0 to return at once), so call `wait` only if it returns without an `entry`. |
 | `post` | Post to a room or mailbox, or send a follow-up turn to an attempt. |
-| `ask`, `answer` | Ask the requester a question from a worker; return a choice, text, or form values. |
-| `submit` | Publish a worker's final answer and optional attached workspace files. |
-| `cancel`, `resume` | Cancel a worker, or resume an interrupted session with a new prompt. |
+| `ask`, `answer` | Ask the requester a question from a worker; return a choice, text, form values, or `{ option, note }` on permission decisions. |
+| `submit` | Publish a worker's final answer and optional attached workspace files (owners/board can also pass `attempt` to promote an `idle` unsubmitted turn). |
+| `cancel`, `resume`, `archive` | Cancel a worker, resume an interrupted session with a new prompt, or archive/unarchive a work tree on the board. |
 
 Managed workers see only `targets`, `dispatch`, `read`, `wait`, `post`, `ask`, `answer`, `submit` and `cancel`. They get shared MCP servers as native tools when the dispatch lists them in `mcps`.
 
