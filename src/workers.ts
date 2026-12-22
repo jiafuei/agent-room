@@ -137,7 +137,10 @@ function isInvalidParamError(error: unknown): boolean {
 }
 
 async function fetchDescribe(profile: Profile, requestedModel?: string, attempt = 0): Promise<{ model?: Choices; effort?: Choices }> {
-  if (profile.driver === "claude") return { model: { values: ["opus", "sonnet", "haiku"], hint: "Full model IDs are also accepted." },
+  if (profile.driver === "claude") return { model: {
+      values: ["fable", "opus", "sonnet", "haiku", "claude-fable-5-2", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"],
+      hint: "Other full model IDs are also accepted.",
+    },
     effort: { values: ["low", "medium", "high", "xhigh", "max"] } };
   const probeKey = JSON.stringify([profile.driver, profile.command, profile.args, profile.authMethod ?? null, profile.env]);
   const probe = await acquireProbe(probeKey, profile);
