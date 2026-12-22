@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
-import { HttpError, type Artifact, type Attempt, type Entry, type State } from "./api.ts";
+import { HttpError, type Artifact, type Attempt, type AttemptProgress, type Entry, type State } from "./api.ts";
 
 type StoredEntry = Omit<Entry, "data"> & { data: string };
 
@@ -21,7 +21,7 @@ export class Board {
       CREATE TABLE IF NOT EXISTS conversation_rooms (conversation TEXT PRIMARY KEY, room TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS attempts (
         id TEXT PRIMARY KEY, work TEXT NOT NULL, room TEXT NOT NULL, target TEXT NOT NULL,
-        goal TEXT NOT NULL, cwd TEXT NOT NULL, model TEXT, effort TEXT,
+        goal TEXT NOT NULL, cwd TEXT NOT NULL, source_cwd TEXT, model TEXT, effort TEXT,
         permissions TEXT NOT NULL, mcps TEXT NOT NULL, resumable INTEGER NOT NULL DEFAULT 0,
         parent TEXT, mailbox TEXT NOT NULL, delivery TEXT NOT NULL, opencode TEXT,
         session TEXT, state TEXT NOT NULL, caller TEXT NOT NULL, request_key TEXT NOT NULL,
@@ -52,15 +52,17 @@ export class Board {
     // Databases created before traces carried a time gain the column; older rows have none.
     if (!this.db.query("SELECT 1 FROM pragma_table_info('traces') WHERE name='time'").get())
       this.db.exec("ALTER TABLE traces ADD COLUMN time TEXT");
+    if (!this.db.query("SELECT 1 FROM pragma_table_info('attempts') WHERE name='source_cwd'").get())
+      this.db.exec("ALTER TABLE attempts ADD COLUMN source_cwd TEXT");
   }
   transaction<T>(action: () => T): T {
     return this.db.transaction(action).immediate();
   }
   attempt(id: string): Attempt {
-    const row = this.db.query<Omit<Attempt, "mcps" | "resumable"> & { mcps: string; resumable: number }, [string]>(`SELECT id,work,room,target,goal,cwd,model,effort,permissions,mcps,resumable,
+    const row = this.db.query<Omit<Attempt, "mcps" | "resumable"> & { mcps: string; resumable: number }, [string]>(`SELECT id,work,room,target,goal,cwd,source_cwd,model,effort,permissions,mcps,resumable,
       parent,mailbox,delivery,opencode,session,state FROM attempts WHERE id=?`).get(id);
     if (!row) throw new HttpError(404, `Unknown attempt ${id}`);
-    return { ...row, mcps: JSON.parse(row.mcps), resumable: !!row.resumable };
+    return { ...row, source_cwd: row.source_cwd ?? null, mcps: JSON.parse(row.mcps), resumable: !!row.resumable };
   }
   latest(work: string): Attempt {
     const row = this.db.query<Pick<Attempt, "id">, [string]>("SELECT id FROM attempts WHERE work=? ORDER BY rowid DESC LIMIT 1").get(work);
@@ -147,6 +149,97 @@ export class Board {
     this.flushTraces(attempt);
     return this.db.query<Pick<StoredEntry, "cursor" | "kind" | "data"> & { time: string | null }, [string, number]>("SELECT cursor,kind,data,time FROM traces WHERE attempt=? AND cursor>? ORDER BY cursor LIMIT 200")
       .all(attempt, after).map(row => ({ ...row, data: JSON.parse(row.data) }));
+  }
+  progress(attemptId: string): AttemptProgress {
+    this.flushTraces(attemptId);
+    const a = this.attempt(attemptId);
+    const now = Date.now();
+    const entryTimes = this.db.query<{ started: string | null; last_entry: string | null }, [string, string]>(
+      "SELECT min(time) AS started, max(time) AS last_entry FROM entries WHERE work=? AND attempt=?",
+    ).get(a.work, attemptId);
+    const traceTimes = this.db.query<{ last_trace: string | null }, [string]>(
+      "SELECT max(time) AS last_trace FROM traces WHERE attempt=?",
+    ).get(attemptId);
+    const startedTs = entryTimes?.started ? Date.parse(entryTimes.started) : NaN;
+    const elapsed_ms = Number.isFinite(startedTs) ? Math.max(0, now - startedTs) : null;
+    const lastEntryTs = entryTimes?.last_entry ? Date.parse(entryTimes.last_entry) : NaN;
+    const lastTraceTs = traceTimes?.last_trace ? Date.parse(traceTimes.last_trace) : NaN;
+    const latestTs = Number.isFinite(lastEntryTs) && Number.isFinite(lastTraceTs)
+      ? Math.max(lastEntryTs, lastTraceTs)
+      : Number.isFinite(lastTraceTs) ? lastTraceTs : lastEntryTs;
+    const idle_ms = Number.isFinite(latestTs) ? Math.max(0, now - latestTs) : null;
+
+    const toolRows = this.db.query<{ data: string }, [string]>(
+      "SELECT data FROM traces WHERE attempt=? AND kind='tool' ORDER BY cursor ASC",
+    ).all(attemptId);
+    const toolsById = new Map<string, { name?: string; title?: string; status?: string }>();
+    let idlessTools = 0;
+    let lastTool: { name?: string; title?: string; status?: string } | undefined;
+    for (const row of toolRows) {
+      const item = JSON.parse(row.data) as { id?: unknown; name?: unknown; title?: unknown; status?: unknown };
+      if (!item || typeof item !== "object") continue;
+      const id = typeof item.id === "string" && item.id ? item.id : undefined;
+      const patch: { name?: string; title?: string; status?: string } = {};
+      if (typeof item.name === "string" && item.name) patch.name = item.name;
+      if (typeof item.title === "string" && item.title) patch.title = item.title;
+      if (typeof item.status === "string" && item.status) patch.status = item.status;
+      if (id) {
+        const merged = { ...toolsById.get(id), ...patch };
+        toolsById.set(id, merged);
+        lastTool = merged;
+      } else {
+        idlessTools++;
+        lastTool = patch;
+      }
+    }
+    const tool_calls = toolsById.size + idlessTools;
+
+    let plan: AttemptProgress["plan"];
+    const planRow = this.db.query<{ data: string }, [string]>(
+      "SELECT data FROM traces WHERE attempt=? AND kind='plan' ORDER BY cursor DESC LIMIT 1",
+    ).get(attemptId);
+    if (planRow) {
+      const entries = JSON.parse(planRow.data) as unknown;
+      if (Array.isArray(entries) && entries.length > 0) {
+        const steps = entries.filter((s): s is { status?: unknown; content?: unknown } => Boolean(s && typeof s === "object"));
+        const completed = steps.filter(s => s.status === "completed").length;
+        const currentStep = steps.find(s => s.status === "in_progress") ?? steps.find(s => s.status !== "completed");
+        const current = typeof currentStep?.content === "string" && currentStep.content.trim()
+          ? currentStep.content.trim() : undefined;
+        plan = { completed, total: steps.length, ...(current ? { current } : {}) };
+      }
+    }
+
+    let last_output: string | undefined;
+    const textRows = this.db.query<{ data: string }, [string]>(
+      "SELECT data FROM traces WHERE attempt=? AND kind='text' ORDER BY cursor DESC LIMIT 8",
+    ).all(attemptId);
+    const joinedText = textRows.reverse().map(r => JSON.parse(r.data)).filter((s): s is string => typeof s === "string").join("").trim();
+    if (joinedText) {
+      last_output = joinedText.length > 240 ? `…${joinedText.slice(-239)}` : joinedText;
+    } else {
+      const thoughtRows = this.db.query<{ data: string }, [string]>(
+        "SELECT data FROM traces WHERE attempt=? AND kind='thought' ORDER BY cursor DESC LIMIT 8",
+      ).all(attemptId);
+      const joinedThought = thoughtRows.reverse().map(r => JSON.parse(r.data)).filter((s): s is string => typeof s === "string").join("").trim();
+      if (joinedThought) {
+        last_output = joinedThought.length > 160 ? `…${joinedThought.slice(-159)}` : joinedThought;
+      }
+    }
+
+    return {
+      attempt: a.id,
+      target: a.target,
+      model: a.model,
+      effort: a.effort,
+      state: a.state,
+      elapsed_ms,
+      idle_ms,
+      tool_calls,
+      ...(lastTool && Object.keys(lastTool).length > 0 ? { last_tool: lastTool } : {}),
+      ...(plan ? { plan } : {}),
+      ...(last_output ? { last_output } : {}),
+    };
   }
   close() {
     this.flushTraces();

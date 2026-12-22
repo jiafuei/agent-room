@@ -3,11 +3,11 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { isAbsolute, join } from "node:path";
 import { realpath } from "node:fs/promises";
-import { HttpError, inputs, finished, type Artifact, type Attempt, type Caller, type Input, type JsonAnswer, type Operation, type Receipt, type State, type Worker, type WorkerHost } from "./api.ts";
-import { home, installed, origin, profiles, profilesMtime } from "./config.ts";
+import { HttpError, inputs, finished, type Artifact, type Attempt, type AttemptProgress, type Caller, type Input, type JsonAnswer, type Operation, type Receipt, type State, type Worker, type WorkerHost } from "./api.ts";
+import { home, installed, origin, profiles, profilesMtime, type Profile } from "./config.ts";
 import { Board, newId } from "./storage.ts";
-import { attach } from "./workspace.ts";
-import { claudeReadTools, clearDescribeCache, closeProbes, describe, startWorker } from "./workers.ts";
+import { artifactMime, attach, prepareWorktree, removeWorktree, worktreeStatus } from "./workspace.ts";
+import { claudeReadTools, clearDescribeCache, closeProbes, describe, peekDescribe, startWorker } from "./workers.ts";
 import { SharedMcp } from "./shared-mcp.ts";
 
 const exec = promisify(execFile);
@@ -17,6 +17,34 @@ const notices = new Set(["needs_input", "submitted", "turn_ended", "failed", "ca
 const roomAddress = (id: string) => id.startsWith("room:") ? id : `room:${id}`;
 const workerIdleMs = () => Number(process.env.AGENT_ROOM_WORKER_IDLE_MS ?? 120_000);
 const AUTO_RESUME_PROMPT = "The Agent Room daemon restarted while you were working. Continue your assignment from where you left off. Do not repeat completed work; call submit when finished.";
+const TURN_ENDED_HINT = "Worker ended its turn without calling submit (state: idle). Use entry.text directly, call post to continue or ask it to submit files, or call submit({ attempt, text }) to finalize.";
+
+function targetCapabilities(p: Profile) {
+  return {
+    driver: p.driver,
+    mcp: p.mcp,
+    canDelegate: p.mcp !== "none",
+    readOnly: (p.driver === "claude" || Object.keys(p.readOnlyEnv).length > 0) ? "strict" as const : "commands_only" as const,
+  };
+}
+
+function trimIncompleteUtf8Tail(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length;
+  if (len === 0) return bytes;
+  const minIdx = Math.max(0, len - 3);
+  for (let i = len - 1; i >= minIdx; i--) {
+    const b = bytes[i]!;
+    if ((b & 0xc0) === 0x80) continue;
+    if (b < 0x80) return bytes;
+    const seqLen = (b & 0xe0) === 0xc0 ? 2
+      : (b & 0xf0) === 0xe0 ? 3
+      : (b & 0xf8) === 0xf0 ? 4
+      : 0;
+    if (seqLen === 0) return bytes;
+    return len - i < seqLen ? bytes.subarray(0, i) : bytes;
+  }
+  return bytes;
+}
 
 export class Room {
   board = new Board(home);
@@ -28,6 +56,7 @@ export class Room {
   live = new Map<string, Live>();
   callbacks = new Map<string, string>();
   interactions = new Map<string, Interaction & { question: string }>();
+  rememberedPermissions = new Map<string, Set<string>>();
   preparing = new Map<string, Promise<Receipt>>();
   stopped = false;
   draining = false;
@@ -162,11 +191,22 @@ export class Room {
     switch (name) {
       case "targets": {
         this.reloadProfiles();
-        const { target, model: requestedModel, query, full, all, refresh } = inputs.targets.parse(raw);
+        const { target, model: requestedModel, query, full, all, details, refresh } = inputs.targets.parse(raw);
         if (!target && (query || requestedModel)) throw new HttpError(400, "Specify a target to inspect or search models");
         if (!target) {
-          const targets = Object.entries(this.profiles).map(([name, p]) => ({ name, installed: installed(p.command) }));
+          const targets = Object.entries(this.profiles).map(([name, p]) => {
+            const isInstalled = installed(p.command);
+            const cached = isInstalled ? peekDescribe(p) : undefined;
+            return {
+              name,
+              installed: isInstalled,
+              ...targetCapabilities(p),
+              defaultModel: p.model ?? cached?.model?.default ?? null,
+              defaultEffort: p.effort ?? cached?.effort?.default ?? null,
+            };
+          });
           if (all) return targets;
+          if (details) return targets.filter(t => t.installed);
           return targets.filter(t => t.installed).map(t => t.name);
         }
         const profile = this.profiles[target];
@@ -183,10 +223,17 @@ export class Room {
         const modelChoices = model && !full && model.values.length > limit
           ? { total: model.values.length, hint: `Search with query (CLI: targets ${target} --query <text>).` }
           : model;
-        return { name: target, command, args, ...(requestedModel ? { model: requestedModel } : {}), available: {
-          model: model && { ...modelChoices, default: profile.model ?? model.default },
-          effort: effort && { ...effort, default: profile.effort ?? effort.default },
-        } };
+        return {
+          name: target,
+          command,
+          args,
+          ...(requestedModel ? { model: requestedModel } : {}),
+          capabilities: targetCapabilities(profile),
+          available: {
+            model: model && { ...modelChoices, default: profile.model ?? model.default },
+            effort: effort && { ...effort, default: profile.effort ?? effort.default },
+          },
+        };
       }
       case "context": return { room: this.roomFor(caller, inputs.context.parse(raw).room) };
       case "mcp_share": {
@@ -231,11 +278,28 @@ export class Room {
       }
       case "read": return this.read(inputs.read.parse(raw), caller);
       case "wait": return this.wait(inputs.wait.parse(raw), signal);
-      case "post": return this.post(inputs.post.parse(raw), caller);
-      case "answer": return this.answer(inputs.answer.parse(raw), caller);
+      case "post": {
+        const parsed = inputs.post.parse(raw);
+        const entry = await this.post(parsed, caller);
+        const targeted = parsed.to.startsWith("attempt:") || parsed.to.startsWith("work:");
+        if (parsed.timeout_ms > 0 && targeted && entry.work) {
+          const waited = await this.wait({ work: entry.work, after: entry.cursor, timeout_ms: parsed.timeout_ms }, signal);
+          return { ...entry, after: entry.cursor, ...waited };
+        }
+        return entry;
+      }
+      case "answer": {
+        const parsed = inputs.answer.parse(raw);
+        const entry = this.answer(parsed, caller);
+        if (parsed.timeout_ms > 0) {
+          const waited = await this.wait({ work: entry.work, after: entry.cursor, timeout_ms: parsed.timeout_ms }, signal);
+          return { ...entry, after: entry.cursor, ...waited };
+        }
+        return { ...entry, after: entry.cursor };
+      }
       case "cancel": return this.cancel(inputs.cancel.parse(raw).attempt, caller);
       case "resume": {
-        const { attempt, text } = inputs.resume.parse(raw);
+        const { attempt, text, timeout_ms } = inputs.resume.parse(raw);
         const a = this.board.attempt(attempt);
         if (a.state !== "unknown" || !a.session) throw new HttpError(400, "Resume needs an interrupted attempt with a saved session ID");
         // Claim the attempt so a second resume fails and deliveries wait; a failed reconnect leaves it resumable.
@@ -247,14 +311,28 @@ export class Room {
         finally { live.busy = false; }
         const entry = this.board.append(a, "resumed", text);
         this.enqueue({ ...a, state: "running" }, text);
+        if (timeout_ms > 0) {
+          const waited = await this.wait({ work: a.work, after: entry.cursor, timeout_ms }, signal);
+          return { work: a.work, attempt: a.id, after: entry.cursor, ...waited };
+        }
         return { work: a.work, attempt: a.id, after: entry.cursor };
       }
       case "archive": {
         if (caller.attempt) throw new HttpError(403, "Operation archive is not allowed for a worker");
-        const { work, archived } = inputs.archive.parse(raw);
-        this.board.latest(work);
+        const { work, archived, cleanup_worktree } = inputs.archive.parse(raw);
+        const latest = this.board.latest(work);
+        let worktree_cleaned = false;
+        if (cleanup_worktree) {
+          if (!(finished(latest.state) || latest.state === "idle"))
+            throw new HttpError(400, "Cannot clean up worktree while work is still active");
+          await this.release(latest.id);
+          if (latest.source_cwd) {
+            await removeWorktree(home, latest.cwd, latest.source_cwd);
+            worktree_cleaned = true;
+          }
+        }
         this.board.setArchived(work, archived);
-        return { work, archived };
+        return cleanup_worktree !== undefined ? { work, archived, worktree_cleaned } : { work, archived };
       }
       case "submit": {
         const parsed = inputs.submit.parse(raw);
@@ -306,6 +384,8 @@ export class Room {
     if (!installed(profile.command)) throw new HttpError(400, `Target ${target} needs the missing command ${profile.command}. Use targets to choose an installed target.`);
     const previous = input.work ? this.board.latest(input.work) : undefined;
     if (previous && input.parent) throw new HttpError(400, "A handoff keeps its parent; use parent only for new child work");
+    if (input.worktree && previous && !previous.source_cwd)
+      throw new HttpError(400, "worktree must be set on the initial dispatch of a work");
     const requester = caller.attempt ?? (input.parent ? this.board.latest(input.parent) : undefined);
     const parent = previous ? previous.parent : requester?.id ?? null;
     const opencode = previous ? previous.opencode : caller.openCodeSession ?? null;
@@ -313,10 +393,10 @@ export class Room {
     const directory = input.cwd ?? base?.cwd;
     if (!directory) throw new HttpError(400, "Specify cwd for the first dispatch");
     if (!isAbsolute(directory)) throw new HttpError(400, "cwd must be absolute");
-    const cwd = await realpath(directory);
+    const resolvedDirectory = await realpath(directory);
     // A worker cannot grant its children more than it was granted.
     const mcps = caller.attempt?.mcps ?? input.mcps ?? base?.mcps ?? [];
-    const shared = this.shared.refresh(undefined, cwd);
+    const shared = this.shared.refresh(undefined, resolvedDirectory);
     const missing = mcps.filter(name => !shared.includes(name));
     if (missing.length) throw new HttpError(400, `Unknown shared MCP servers: ${missing.join(", ")}. Shared: ${shared.join(", ") || "none"}`);
     const permissions = caller.attempt?.permissions ?? input.permissions ?? base?.permissions ?? "ask";
@@ -324,10 +404,21 @@ export class Room {
     if (delivery === "wake" && !opencode && !(previous ? parent : caller.attempt))
       throw new HttpError(400, "Wake delivery requires a managed requester or an OpenCode session. Use inbox delivery from this client.");
     const room = this.roomFor(caller, input.room, base?.room);
+    const workId = previous?.work ?? newId("work");
+    let cwd = resolvedDirectory;
+    let source_cwd: string | null = null;
+    if (previous) {
+      cwd = input.cwd ? resolvedDirectory : previous.cwd;
+      source_cwd = input.cwd ? null : previous.source_cwd;
+    } else if (input.worktree) {
+      const wt = await prepareWorktree(home, resolvedDirectory, workId);
+      cwd = wt.cwd;
+      source_cwd = resolvedDirectory;
+    }
     this.shared.bindRoomDir(room, cwd);
     const id = newId("attempt");
     const a: Attempt = {
-      id, cwd, work: previous?.work ?? newId("work"), room,
+      id, cwd, source_cwd, work: workId, room,
       parent, mailbox: input.reply_to ?? previous?.mailbox ?? caller.attempt?.id ?? newId("mailbox"), opencode,
       target, goal: input.goal, state: "queued", session: null, delivery,
       model: input.model ?? profile.model ?? null, effort: input.effort ?? profile.effort ?? null, mcps, resumable: false,
@@ -335,11 +426,14 @@ export class Room {
     };
     const receipt = this.board.transaction(() => {
       const entry = this.board.append(a, "queued", a.goal);
-      const result: Receipt = { work: a.work, attempt: id, room: a.room, reply_to: a.mailbox, after: entry.cursor,
-        state: "queued", delivery, request_key: key };
-      db.prepare(`INSERT INTO attempts(id,work,room,target,goal,cwd,model,effort,permissions,mcps,parent,mailbox,delivery,opencode,session,state,caller,request_key,receipt)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(id, a.work, a.room, target, a.goal, a.cwd, a.model, a.effort, a.permissions, JSON.stringify(mcps),
+      const result: Receipt = {
+        work: a.work, attempt: id, room: a.room, reply_to: a.mailbox, after: entry.cursor,
+        state: "queued", delivery, request_key: key,
+        ...(a.source_cwd ? { worktree: { cwd: a.cwd, source_cwd: a.source_cwd } } : {}),
+      };
+      db.prepare(`INSERT INTO attempts(id,work,room,target,goal,cwd,source_cwd,model,effort,permissions,mcps,parent,mailbox,delivery,opencode,session,state,caller,request_key,receipt)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, a.work, a.room, target, a.goal, a.cwd, a.source_cwd, a.model, a.effort, a.permissions, JSON.stringify(mcps),
           a.parent, a.mailbox, delivery, a.opencode, null, "queued", who, key, JSON.stringify(result));
       return result;
     });
@@ -509,24 +603,35 @@ export class Room {
   async submit(a: Attempt, input: Input<"submit">) {
     if (this.board.attempt(a.id).state === "submitted") return this.board.submission(a.id);
     const artifacts = await attach(home, a.cwd, input.files);
+    const ws = a.source_cwd ? await worktreeStatus(a.cwd).catch(() => undefined) : undefined;
     const state = this.board.attempt(a.id).state;
     if (state === "submitted") return this.board.submission(a.id);
     if (finished(state)) throw new HttpError(400, `Attempt is ${state}`);
-    return this.publish(a, "submitted", input.text, { artifacts }, "submitted", artifacts);
+    const data: JsonAnswer = {
+      artifacts,
+      ...(a.source_cwd ? { workspace: { isolated: true, cwd: a.cwd, source_cwd: a.source_cwd, ...(ws ?? {}) } } : {}),
+    };
+    return this.publish(a, "submitted", input.text, data, "submitted", artifacts);
   }
   async post(input: Input<"post">, caller: Caller) {
-    if (input.files.length && !caller.attempt) throw new HttpError(400, "File attachments require a worker workspace");
-    const artifacts = caller.attempt ? await attach(home, caller.attempt.cwd, input.files) : [];
-    const target = input.to.startsWith("attempt:") ? this.board.attempt(input.to) : undefined;
+    if (input.files.length > 0 && caller.isBoard)
+      throw new HttpError(403, "Board connections cannot attach local files");
+    const target = input.to.startsWith("attempt:") ? this.board.attempt(input.to)
+      : input.to.startsWith("work:") ? this.board.latest(input.to)
+      : undefined;
     if (caller.attempt && target && target.room !== caller.attempt.room)
       throw new HttpError(403, "Workers cannot post to attempts in another room");
     const a = target ?? caller.attempt;
     const reopen = target?.state === "submitted" && target.resumable;
     if (target && finished(target.state) && !reopen) throw new HttpError(400, "Start a new attempt for completed work");
+    const attachCwd = caller.attempt ? caller.attempt.cwd : (caller.cwd ?? target?.cwd);
+    if (input.files.length > 0 && !attachCwd)
+      throw new HttpError(400, "File attachments require a workspace cwd");
+    const artifacts = input.files.length > 0 ? await attach(home, attachCwd!, input.files) : [];
     const room = input.to.startsWith("room:") ? input.to : a?.room ?? this.roomFor(caller);
     const entry = this.board.transaction(() => {
       this.board.recordArtifacts(artifacts);
-      const message = this.board.append({ work: a?.work ?? "", id: a?.id ?? "", room, mailbox: input.to }, "message", input.text,
+      const message = this.board.append({ work: a?.work ?? "", id: a?.id ?? "", room, mailbox: target ? target.id : input.to }, "message", input.text,
         { artifacts, from: caller.attempt?.id ?? "local" });
       // A follow-up continues the submitted session; its next submit publishes a new answer.
       if (reopen) this.board.state(target.id, "idle");
@@ -534,20 +639,23 @@ export class Room {
       return message;
     });
     if (target) void this.deliver(entry.cursor);
-    return entry;
+    return { ...entry, after: entry.cursor };
   }
   async ask(a: Attempt, kind: string, question: string, details: JsonAnswer, signal: AbortSignal): Promise<JsonAnswer> {
     const live = this.live.get(a.id);
     if (!live || finished(this.board.attempt(a.id).state)) throw new Error("Worker is no longer active");
     if (kind === "permission") {
       // Room's own tools only reach Room. allow_all approves the rest; read_only approves reads and refuses the rest.
-      const tool = details.tool as { name?: string; tool_name?: string; kind?: string };
+      const tool = (details.tool ?? {}) as { name?: string; tool_name?: string; kind?: string };
+      const toolName = String(tool.tool_name ?? tool.name ?? "");
       const options = details.options as Array<{ optionId: string; kind?: string }>;
       const allow = options.find(o => o.kind === "allow_always") ?? options.find(o => o.kind === "allow_once");
       const reject = options.find(o => o.kind === "reject_once") ?? options.find(o => o.kind === "reject_always");
       const reads = ["read", "search", "fetch", "think"].includes(tool.kind ?? "") || claudeReadTools.includes(tool.tool_name ?? "");
       const own = /^mcp_+agent_room_+\w+$/.test(tool.name ?? tool.tool_name ?? "");
-      const choice = own || a.permissions === "allow_all" || (a.permissions === "read_only" && reads) ? allow
+      const remembered = this.rememberedPermissions.get(a.id);
+      const isRemembered = Boolean(remembered && (remembered.has("*") || (toolName && remembered.has(toolName))));
+      const choice = own || a.permissions === "allow_all" || isRemembered || (a.permissions === "read_only" && reads) ? allow
         : a.permissions === "read_only" ? reject : undefined;
       if (choice) {
         this.board.append(a, choice === allow ? "approved" : "refused", question, { kind: "permission", option: choice.optionId });
@@ -588,8 +696,20 @@ export class Room {
     const answer = typeof input.answer === "object" && input.answer !== null && !Array.isArray(input.answer)
       ? input.answer as JsonAnswer : { value: input.answer };
     if (pending.kind === "permission") {
-      const options = pending.details.options as Array<{ optionId: string }>;
-      if (!options.some(o => o.optionId === answer.option)) throw new HttpError(400, "Choose one of the listed option IDs");
+      const options = pending.details.options as Array<{ optionId: string; kind?: string }>;
+      const chosen = options.find(o => o.optionId === answer.option);
+      if (!chosen) throw new HttpError(400, "Choose one of the listed option IDs");
+      const tool = pending.details.tool as { tool_name?: string; name?: string } | undefined;
+      const toolName = String(tool?.tool_name ?? tool?.name ?? "");
+      if (chosen.optionId === "allow_all") {
+        let set = this.rememberedPermissions.get(a.id);
+        if (!set) { set = new Set(); this.rememberedPermissions.set(a.id, set); }
+        set.add("*");
+      } else if (chosen.kind === "allow_always" && toolName) {
+        let set = this.rememberedPermissions.get(a.id);
+        if (!set) { set = new Set(); this.rememberedPermissions.set(a.id, set); }
+        set.add(toolName);
+      }
     }
     this.interactions.delete(input.interaction);
     pending.resolve(answer);
@@ -616,16 +736,44 @@ export class Room {
     void this.release(id);
     return { attempt: id, state: "cancelled" };
   }
-  async read({ address, after, permissions }: Input<"read">, caller: Caller) {
+  async read({ address, after, permissions, offset, max_bytes }: Input<"read">, caller: Caller) {
     const db = this.board.db;
     if (!address && !caller.attempt) {
-      return db.prepare("SELECT id,work,room,target,goal,state,mailbox,cwd FROM attempts ORDER BY rowid DESC LIMIT 100").all();
+      return db.prepare("SELECT id,work,room,target,goal,state,mailbox,cwd,source_cwd FROM attempts ORDER BY rowid DESC LIMIT 100").all();
     }
     address ??= caller.attempt!.id;
     if (address.startsWith("artifact:")) {
       const row = db.query<Artifact, [string]>("SELECT * FROM artifacts WHERE id=?").get(address);
       if (!row) throw new HttpError(404, `Unknown artifact ${address}`);
-      return { ...row, download: `/artifacts/${address}`, path: join(home, "blobs", String(row.digest)) };
+      const blobPath = join(home, "blobs", String(row.digest));
+      const mime = artifactMime(row.filename);
+      const base = { ...row, mime, download: `/artifacts/${address}`, path: blobPath };
+      if (mime.startsWith("image/")) {
+        return { ...base, binary: true };
+      }
+      const end = Math.min(row.size, offset + max_bytes);
+      const bytes = end > offset
+        ? new Uint8Array(await Bun.file(blobPath).slice(offset, end).arrayBuffer())
+        : new Uint8Array(0);
+      if (bytes.includes(0)) {
+        return { ...base, binary: true };
+      }
+      const validBytes = offset + bytes.length < row.size ? trimIncompleteUtf8Tail(bytes) : bytes;
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true }).decode(validBytes);
+        const nextOffset = offset + validBytes.length;
+        const truncated = nextOffset < row.size;
+        return {
+          ...base,
+          text,
+          offset,
+          bytes_read: validBytes.length,
+          truncated,
+          ...(truncated ? { next_offset: nextOffset } : {}),
+        };
+      } catch {
+        return { ...base, binary: true };
+      }
     }
     const column = address.startsWith("work:") ? "work" : address.startsWith("attempt:") ? "attempt"
       : address.startsWith("room:") ? "room" : "recipient";
@@ -634,6 +782,7 @@ export class Room {
     if (column === "work" || column === "attempt") {
       const a = column === "work" ? this.board.latest(address) : this.board.attempt(address);
       result.attempt = a;
+      result.progress = this.board.progress(a.id);
       result.deliveries = db.prepare("SELECT d.entry,d.status,d.error FROM deliveries d JOIN entries e ON d.entry=e.cursor WHERE e.attempt=? ORDER BY d.entry").all(a.id);
     } else result.address = address;
     return result;
@@ -648,7 +797,15 @@ export class Room {
         for (;;) {
           const entries = this.board.entries("work", targetWork, cursor);
           const entry = entries.find(e => notices.has(e.kind));
-          if (entry) return { work: targetWork, after: entry.cursor, entry, state: a.state };
+          if (entry) {
+            return {
+              work: targetWork,
+              after: entry.cursor,
+              entry,
+              state: a.state,
+              ...(entry.kind === "turn_ended" ? { hint: TURN_ENDED_HINT } : {}),
+            };
+          }
           cursor = entries.at(-1)?.cursor ?? cursor;
           if (entries.length < 100) break;
         }
@@ -660,7 +817,10 @@ export class Room {
       const changed = Promise.withResolvers<Record<string, unknown>>();
       const update = () => { const value = read(); if (value) changed.resolve(value); };
       const abort = () => changed.reject(new Error("Wait disconnected"));
-      const timer = setTimeout(() => changed.resolve({ work: targetWork, after: cursor, state: this.board.latest(targetWork).state, timeout: true }), timeout_ms);
+      const timer = setTimeout(() => {
+        const latest = this.board.latest(targetWork);
+        changed.resolve({ work: targetWork, after: cursor, state: latest.state, timeout: true, progress: this.board.progress(latest.id) });
+      }, timeout_ms);
       this.board.changes.on(targetWork, update);
       signal.addEventListener("abort", abort, { once: true });
       try { return await changed.promise; }
@@ -693,7 +853,14 @@ export class Room {
           const entry = entries.find(e => notices.has(e.kind));
           if (entry) {
             cursors[w] = entry.cursor;
-            return { work: w, after: entry.cursor, entry, state: latest.state, cursors: { ...cursors } };
+            return {
+              work: w,
+              after: entry.cursor,
+              entry,
+              state: latest.state,
+              cursors: { ...cursors },
+              ...(entry.kind === "turn_ended" ? { hint: TURN_ENDED_HINT } : {}),
+            };
           }
           cursors[w] = entries.at(-1)?.cursor ?? cursors[w]!;
           if (entries.length < 100) break;
@@ -723,8 +890,13 @@ export class Room {
     const abort = () => changed.reject(new Error("Wait disconnected"));
     const timer = setTimeout(() => {
       const states: Record<string, State> = {};
-      for (const w of uniqueWorks) states[w] = this.board.latest(w).state;
-      changed.resolve({ timeout: true, states, cursors: { ...cursors } });
+      const progress: Record<string, AttemptProgress> = {};
+      for (const w of uniqueWorks) {
+        const latest = this.board.latest(w);
+        states[w] = latest.state;
+        progress[w] = this.board.progress(latest.id);
+      }
+      changed.resolve({ timeout: true, states, cursors: { ...cursors }, progress });
     }, timeout_ms);
     for (const w of uniqueWorks) this.board.changes.on(w, update);
     signal.addEventListener("abort", abort, { once: true });
